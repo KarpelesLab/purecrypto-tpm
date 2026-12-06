@@ -979,13 +979,7 @@ impl Public {
     pub fn ecc_decrypt(name_alg: Alg) -> Self {
         Public::ecc(
             name_alg,
-            ObjectAttributes::empty().with(
-                ObjectAttributes::FIXED_TPM
-                    | ObjectAttributes::FIXED_PARENT
-                    | ObjectAttributes::SENSITIVE_DATA_ORIGIN
-                    | ObjectAttributes::USER_WITH_AUTH
-                    | ObjectAttributes::DECRYPT,
-            ),
+            decrypt_attributes(),
             SymDefObject::null(),
             AsymScheme::Null,
             ecc_curve::NIST_P256,
@@ -1003,6 +997,36 @@ impl Public {
                 scheme: KeyedHashScheme::Hmac { hash: name_alg },
             },
             unique: PublicId::KeyedHash(Buffer::empty()),
+        }
+    }
+
+    /// An unrestricted RSA-2048 decryption key for `TPM2_RSA_Encrypt` /
+    /// `TPM2_RSA_Decrypt`. The scheme is left `NULL` so each command picks
+    /// OAEP or RSAES.
+    pub fn rsa_decrypt(name_alg: Alg) -> Self {
+        Public::rsa2048(
+            name_alg,
+            decrypt_attributes(),
+            SymDefObject::null(),
+            AsymScheme::Null,
+        )
+    }
+
+    /// An unrestricted symmetric-cipher key (`SYMCIPHER`, Part 2,
+    /// §12.2.3.7) for `TPM2_EncryptDecrypt2`, with both `decrypt` and `sign`
+    /// set so it can encrypt as well as decrypt. `sym` fixes the cipher, key
+    /// size and mode ([`SymDefObject::aes128_cfb`], …). Its mode may be
+    /// `TPM_ALG_NULL` to let each command choose one.
+    ///
+    /// `sensitiveDataOrigin` is set (the TPM generates the key). Clear it to
+    /// import a key supplied in [`SensitiveCreate::data`].
+    pub fn symmetric_cipher(name_alg: Alg, sym: SymDefObject) -> Self {
+        Public {
+            name_alg,
+            attributes: signing_attributes().with(ObjectAttributes::DECRYPT),
+            auth_policy: Buffer::empty(),
+            parameters: PublicParms::SymCipher { sym },
+            unique: PublicId::SymCipher(Buffer::empty()),
         }
     }
 
@@ -1168,6 +1192,17 @@ const fn signing_attributes() -> ObjectAttributes {
             | ObjectAttributes::SENSITIVE_DATA_ORIGIN
             | ObjectAttributes::USER_WITH_AUTH
             | ObjectAttributes::SIGN_ENCRYPT,
+    )
+}
+
+/// fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | decrypt.
+const fn decrypt_attributes() -> ObjectAttributes {
+    ObjectAttributes(
+        ObjectAttributes::FIXED_TPM
+            | ObjectAttributes::FIXED_PARENT
+            | ObjectAttributes::SENSITIVE_DATA_ORIGIN
+            | ObjectAttributes::USER_WITH_AUTH
+            | ObjectAttributes::DECRYPT,
     )
 }
 
@@ -1474,6 +1509,8 @@ mod tests {
             Public::ecc_signing(Alg::SHA256),
             Public::ecc_restricted_signing(Alg::SHA256),
             Public::ecc_decrypt(Alg::SHA256),
+            Public::rsa_decrypt(Alg::SHA256),
+            Public::symmetric_cipher(Alg::SHA256, SymDefObject::aes128_cfb()),
             Public::hmac_key(Alg::SHA256),
             Public::sealed_data(Alg::SHA256),
             Public::ek_rsa2048(),

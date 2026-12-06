@@ -17,6 +17,26 @@ pub mod st {
     pub const HASHCHECK: u16 = 0x8024;
     /// `TPM_ST_CREATION` — a creation ticket.
     pub const CREATION: u16 = 0x8021;
+
+    // --- key operations & attestation (Part 2, §6.9) ---
+    /// `TPM_ST_ATTEST_NV` — an `NV_Certify` attestation.
+    pub const ATTEST_NV: u16 = 0x8014;
+    /// `TPM_ST_ATTEST_COMMAND_AUDIT` — a `GetCommandAuditDigest` attestation.
+    pub const ATTEST_COMMAND_AUDIT: u16 = 0x8015;
+    /// `TPM_ST_ATTEST_SESSION_AUDIT` — a `GetSessionAuditDigest` attestation.
+    pub const ATTEST_SESSION_AUDIT: u16 = 0x8016;
+    /// `TPM_ST_ATTEST_CERTIFY` — a `Certify` attestation.
+    pub const ATTEST_CERTIFY: u16 = 0x8017;
+    /// `TPM_ST_ATTEST_QUOTE` — a `Quote` attestation.
+    pub const ATTEST_QUOTE: u16 = 0x8018;
+    /// `TPM_ST_ATTEST_TIME` — a `GetTime` attestation.
+    pub const ATTEST_TIME: u16 = 0x8019;
+    /// `TPM_ST_ATTEST_CREATION` — a `CertifyCreation` attestation.
+    pub const ATTEST_CREATION: u16 = 0x801A;
+    /// `TPM_ST_ATTEST_NV_DIGEST` — an `NV_Certify` digest attestation.
+    pub const ATTEST_NV_DIGEST: u16 = 0x801C;
+    /// `TPM_ST_VERIFIED` — a `VerifySignature` ticket.
+    pub const VERIFIED: u16 = 0x8022;
 }
 
 /// `TPM_SU` — startup / shutdown types.
@@ -130,6 +150,40 @@ pub mod cc {
     /// `TPM2_Hash`.
     pub const HASH: u32 = 0x0000_017D;
     // --- end misc / PCR / clock / testing commands ---
+
+    // --- key operations & attestation (Part 3, §14–18, §20) ---
+    /// `TPM2_Certify`.
+    pub const CERTIFY: u32 = 0x0000_0148;
+    /// `TPM2_CertifyCreation`.
+    pub const CERTIFY_CREATION: u32 = 0x0000_014A;
+    /// `TPM2_GetTime`.
+    pub const GET_TIME: u32 = 0x0000_014C;
+    /// `TPM2_SequenceComplete`.
+    pub const SEQUENCE_COMPLETE: u32 = 0x0000_013E;
+    /// `TPM2_ECDH_ZGen`.
+    pub const ECDH_ZGEN: u32 = 0x0000_0154;
+    /// `TPM2_HMAC`.
+    pub const HMAC: u32 = 0x0000_0155;
+    /// `TPM2_Quote`.
+    pub const QUOTE: u32 = 0x0000_0158;
+    /// `TPM2_RSA_Decrypt`.
+    pub const RSA_DECRYPT: u32 = 0x0000_0159;
+    /// `TPM2_HMAC_Start`.
+    pub const HMAC_START: u32 = 0x0000_015B;
+    /// `TPM2_SequenceUpdate`.
+    pub const SEQUENCE_UPDATE: u32 = 0x0000_015C;
+    /// `TPM2_Sign`.
+    pub const SIGN: u32 = 0x0000_015D;
+    /// `TPM2_ECDH_KeyGen`.
+    pub const ECDH_KEYGEN: u32 = 0x0000_0163;
+    /// `TPM2_RSA_Encrypt`.
+    pub const RSA_ENCRYPT: u32 = 0x0000_0174;
+    /// `TPM2_VerifySignature`.
+    pub const VERIFY_SIGNATURE: u32 = 0x0000_0177;
+    /// `TPM2_HashSequenceStart`.
+    pub const HASH_SEQUENCE_START: u32 = 0x0000_0186;
+    /// `TPM2_EncryptDecrypt2`.
+    pub const ENCRYPT_DECRYPT2: u32 = 0x0000_0193;
 }
 
 /// `TPM_CAP` — capability groups for `TPM2_GetCapability`.

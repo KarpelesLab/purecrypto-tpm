@@ -8,11 +8,13 @@
 //! The most-used items are re-exported here so callers can write
 //! `types::Alg` / `types::Handle` / `types::Public` directly.
 
+pub mod attest;
 pub mod attributes;
 pub mod capability;
 pub mod constants;
 pub mod handles;
 pub mod nv;
+pub mod signature;
 pub mod structures;
 
 pub use attributes::{ObjectAttributes, SessionAttributes};
