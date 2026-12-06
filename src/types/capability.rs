@@ -56,6 +56,7 @@ impl AlgorithmAttributes {
 /// `TPMS_ALG_PROPERTY` — one implemented algorithm and its attributes
 /// (Part 2, §10.8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct AlgProperty {
     /// The algorithm identifier.
     pub alg: Alg,
@@ -128,6 +129,7 @@ impl Unmarshal for CommandAttributes {
 
 /// `TPMS_TAGGED_PROPERTY` — a `TPM_PT` tag and its value (Part 2, §10.8.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct TaggedProperty {
     /// The property tag (a [`pt`] constant).
     pub property: u32,
@@ -147,6 +149,7 @@ impl Unmarshal for TaggedProperty {
 /// `TPMS_TAGGED_PCR_SELECT` — a `TPM_PT_PCR` tag and the PCRs that have that
 /// property (Part 2, §10.8.3).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct TaggedPcrSelect {
     /// The property tag (a [`pt_pcr`](crate::types::constants::pt_pcr)
     /// constant).
@@ -418,6 +421,7 @@ impl fmt::Debug for Manufacturer {
 /// version (Part 2, §6.13). The meaning of the words is vendor-specific;
 /// many vendors put `major.minor` in the 16-bit halves of `high`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct FirmwareVersion {
     /// `TPM_PT_FIRMWARE_VERSION_1`.
     pub high: u32,

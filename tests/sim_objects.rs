@@ -246,10 +246,7 @@ fn evict_control_persist_and_evict() {
     tpm.create(
         TEST_PERSISTENT,
         name.as_slice(),
-        &SensitiveCreate {
-            user_auth: Buffer::empty(),
-            data: Buffer::from(&b"x"[..]),
-        },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(&b"x"[..])),
         &Public::sealed_data(Alg::SHA256),
         &mut Auth::Password(b""),
     )
@@ -295,10 +292,7 @@ fn context_save_and_load() {
     tpm.create(
         h2,
         name.as_slice(),
-        &SensitiveCreate {
-            user_auth: Buffer::empty(),
-            data: Buffer::from(&b"y"[..]),
-        },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(&b"y"[..])),
         &Public::sealed_data(Alg::SHA256),
         &mut Auth::Password(b""),
     )
@@ -322,10 +316,7 @@ fn object_change_auth_then_use_new_auth() {
         .create(
             parent,
             parent_name.as_slice(),
-            &SensitiveCreate {
-                user_auth: Buffer::from(&b"old"[..]),
-                data: Buffer::from(&secret[..]),
-            },
+            &SensitiveCreate::new(Buffer::from(&b"old"[..]), Buffer::from(&secret[..])),
             &Public::sealed_data(Alg::SHA256),
             &mut Auth::Password(b""),
         )

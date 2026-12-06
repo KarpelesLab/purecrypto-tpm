@@ -40,6 +40,7 @@ fn read_yes_no(r: &mut Reader<'_>) -> Result<bool> {
 /// obfuscated by the TPM (Part 1, §36.7), so only compare them between
 /// attestations by the same key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClockInfo {
     /// Milliseconds the TPM has been powered since its clock was last set.
     pub clock: u64,
@@ -74,6 +75,7 @@ impl Unmarshal for ClockInfo {
 
 /// `TPMS_QUOTE_INFO` (Part 2, §10.12.4): what a `TPM2_Quote` attests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct QuoteInfo {
     /// The PCRs that were quoted.
     pub pcr_select: PcrSelectionList,
@@ -84,6 +86,7 @@ pub struct QuoteInfo {
 
 /// `TPMS_CERTIFY_INFO` (Part 2, §10.12.3): what a `TPM2_Certify` attests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CertifyInfo {
     /// Name of the certified object.
     pub name: Buffer,
@@ -94,6 +97,7 @@ pub struct CertifyInfo {
 /// `TPMS_CREATION_INFO` (Part 2, §10.12.7): what a `TPM2_CertifyCreation`
 /// attests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CreationInfo {
     /// Name of the object.
     pub object_name: Buffer,
@@ -103,6 +107,7 @@ pub struct CreationInfo {
 
 /// `TPMS_COMMAND_AUDIT_INFO` (Part 2, §10.12.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CommandAuditInfo {
     /// The monotonic audit counter.
     pub audit_counter: u64,
@@ -116,6 +121,7 @@ pub struct CommandAuditInfo {
 
 /// `TPMS_SESSION_AUDIT_INFO` (Part 2, §10.12.6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SessionAuditInfo {
     /// `true` if every command in the audit was executed exclusively in the
     /// session.
@@ -127,6 +133,7 @@ pub struct SessionAuditInfo {
 /// `TPMS_TIME_ATTEST_INFO` (Part 2, §10.12.2): what a `TPM2_GetTime`
 /// attests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TimeAttestInfo {
     /// `TPMS_TIME_INFO.time`: milliseconds since the last TPM reset.
     pub time: u64,
@@ -140,6 +147,7 @@ pub struct TimeAttestInfo {
 /// `TPMS_NV_CERTIFY_INFO` (Part 2, §10.12.8): what a `TPM2_NV_Certify`
 /// attests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NvCertifyInfo {
     /// Name of the NV index.
     pub index_name: Buffer,
@@ -152,6 +160,7 @@ pub struct NvCertifyInfo {
 /// `TPMS_NV_DIGEST_CERTIFY_INFO` (Part 2, §10.12.9): an NV certification
 /// that carries a digest of the whole index instead of its contents.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NvDigestCertifyInfo {
     /// Name of the NV index.
     pub index_name: Buffer,
@@ -292,6 +301,7 @@ impl Marshal for Attested {
 /// A parsed `Attest` says nothing until its signature is checked; see
 /// [`crate::verify`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Attest {
     /// Qualified Name of the signing key (empty when signed with a `NULL`
     /// key).

@@ -147,10 +147,7 @@ fn create<T: Transport>(
     tpm.create(
         parent.0,
         parent.1,
-        &SensitiveCreate {
-            user_auth: Buffer::empty(),
-            data: Buffer::from(data),
-        },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(data)),
         template,
         &mut Auth::Password(b""),
     )

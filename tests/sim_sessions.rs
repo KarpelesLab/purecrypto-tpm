@@ -121,10 +121,7 @@ fn seal<T: Transport>(
     auth: &[u8],
     parent_auth: &mut Auth<'_>,
 ) -> (Handle, Buffer) {
-    let sensitive = SensitiveCreate {
-        user_auth: Buffer::from(auth),
-        data: Buffer::from(secret),
-    };
+    let sensitive = SensitiveCreate::new(Buffer::from(auth), Buffer::from(secret));
     // noDA: some tests deliberately present a wrong auth value, which must
     // not count towards dictionary-attack lockout across runs.
     let mut template = Public::sealed_data(Alg::SHA256);

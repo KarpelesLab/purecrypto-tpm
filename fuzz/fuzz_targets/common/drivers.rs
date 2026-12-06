@@ -63,10 +63,7 @@ fn attest_result(r: Result<AttestResult>) {
 }
 
 fn point() -> EccPoint {
-    EccPoint {
-        x: Buffer(vec![1; 32]),
-        y: Buffer(vec![2; 32]),
-    }
+    EccPoint::new(Buffer(vec![1; 32]), Buffer(vec![2; 32]))
 }
 
 /// A minimal DER `partialCertificate`: `SEQUENCE { issuer, validity,
@@ -170,12 +167,7 @@ pub fn basic<T: Transport>(tpm: &mut Tpm<T>, which: u8, extra: &[u8]) {
             }
         }
         49 => {
-            let c = Context {
-                sequence: 1,
-                saved_handle: KEY,
-                hierarchy: Handle(rh::OWNER),
-                blob: Buffer(extra.to_vec()),
-            };
+            let c = Context::new(1, KEY, Handle(rh::OWNER), Buffer(extra.to_vec()));
             touch(&tpm.context_load(&c));
         }
         50 => {
@@ -249,10 +241,7 @@ pub const OBJECTS: u8 = 70;
 /// Object, NV, credential, duplication, signing/hash/HMAC, attestation and
 /// asymmetric/symmetric crypto commands.
 pub fn objects<T: Transport>(tpm: &mut Tpm<T>, which: u8, extra: &[u8]) {
-    let sens = SensitiveCreate {
-        user_auth: Buffer(b"auth".to_vec()),
-        data: Buffer::empty(),
-    };
+    let sens = SensitiveCreate::new(Buffer(b"auth".to_vec()), Buffer::empty());
     match which % OBJECTS {
         0 => {
             let r =
@@ -358,13 +347,13 @@ pub fn objects<T: Transport>(tpm: &mut Tpm<T>, which: u8, extra: &[u8]) {
             touch(&tpm.activate_credential(KEY, NAME, KEY2, NAME, &c, &mut pw2()));
         }
         25 => {
-            let blob = ImportBlob {
-                public: Public::ecc_signing(Alg::SHA256),
-                duplicate: Buffer(vec![1; 8]),
-                in_sym_seed: Buffer(vec![2; 8]),
-                encryption_key: Buffer::empty(),
-                symmetric_alg: SymDefObject::null(),
-            };
+            let blob = ImportBlob::new(
+                Public::ecc_signing(Alg::SHA256),
+                Buffer(vec![1; 8]),
+                Buffer(vec![2; 8]),
+                Buffer::empty(),
+                SymDefObject::null(),
+            );
             touch(&tpm.import(KEY, NAME, &blob, &mut pw()));
         }
         26 => {
@@ -425,11 +414,7 @@ pub fn objects<T: Transport>(tpm: &mut Tpm<T>, which: u8, extra: &[u8]) {
             b"q",
             &[0; 32],
             &SigScheme::Null,
-            &Ticket {
-                tag: st::CREATION,
-                hierarchy: Handle(rh::OWNER),
-                digest: Buffer(vec![3; 32]),
-            },
+            &Ticket::new(st::CREATION, Handle(rh::OWNER), Buffer(vec![3; 32])),
             &mut pw(),
         )),
         39 => attest_result(tpm.certify(KEY, NAME, KEY2, NAME, b"q", &SigScheme::Null, &mut pw2())),
@@ -666,21 +651,13 @@ pub fn policy<T: Transport>(tpm: &mut Tpm<T>, which: u8, trial: bool, extra: &[u
         12 => touch(&tpm.policy_duplication_select(&mut s, NAME, NAME, true)),
         13 => touch(&tpm.policy_authorize(&mut s, &[5; 32], b"", NAME, None)),
         14 => {
-            let t = Ticket {
-                tag: st::VERIFIED,
-                hierarchy: Handle(rh::OWNER),
-                digest: Buffer(vec![6; 32]),
-            };
+            let t = Ticket::new(st::VERIFIED, Handle(rh::OWNER), Buffer(vec![6; 32]));
             touch(&tpm.policy_authorize(&mut s, &[5; 32], b"r", NAME, Some(&t)));
         }
         15 => {
             let t = AuthTicket::new(
                 Buffer(vec![0; 8]),
-                Ticket {
-                    tag: st::AUTH_SECRET,
-                    hierarchy: Handle(rh::OWNER),
-                    digest: Buffer(vec![7; 32]),
-                },
+                Ticket::new(st::AUTH_SECRET, Handle(rh::OWNER), Buffer(vec![7; 32])),
             )
             .unwrap();
             touch(&tpm.policy_ticket(&mut s, &t, &[], b"", NAME));

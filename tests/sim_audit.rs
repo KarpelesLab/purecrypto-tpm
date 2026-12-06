@@ -72,10 +72,7 @@ fn hmac_key(tpm: &mut Sim) -> CreatePrimaryResult {
         ObjectAttributes(template.attributes.0 & !ObjectAttributes::SENSITIVE_DATA_ORIGIN);
     tpm.create_primary(
         Handle(rh::OWNER),
-        &SensitiveCreate {
-            user_auth: Buffer::empty(),
-            data: Buffer::from(HMAC_KEY),
-        },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(HMAC_KEY)),
         &template,
         &mut pw(),
     )

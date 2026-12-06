@@ -188,10 +188,10 @@ fn seal_unseal<T: Transport>(tpm: &mut Tpm<T>) -> Result<()> {
     )?;
 
     // Seal a secret under that parent, protected by its own auth value.
-    let sealed = SensitiveCreate {
-        user_auth: Buffer::from(&b"seal-pw"[..]),
-        data: Buffer::from(&b"my secret"[..]),
-    };
+    let sealed = SensitiveCreate::new(
+        Buffer::from(&b"seal-pw"[..]),   // its auth value
+        Buffer::from(&b"my secret"[..]), // the data to seal
+    );
     let blob = tpm.create(
         parent.handle,
         parent.name.as_slice(),
@@ -262,7 +262,7 @@ fn salted_seal<T: Transport>(tpm: &mut Tpm<T>, secret: &[u8]) -> Result<Vec<u8>>
     let blob = tpm.create(
         srk.handle,
         srk.name.as_slice(),
-        &SensitiveCreate { user_auth: Buffer::empty(), data: Buffer::from(secret) },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(secret)),
         &Public::sealed_data(Alg::SHA256),
         &mut Auth::Session { session: &mut sess, auth_value: b"" },
     )?;
@@ -324,7 +324,7 @@ fn seal_to_pcr16<T: Transport>(
     let blob = tpm.create(
         parent.handle,
         parent.name.as_slice(),
-        &SensitiveCreate { user_auth: Buffer::empty(), data: Buffer::from(secret) },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(secret)),
         &template,
         &mut Auth::Password(b""),
     )?;
@@ -378,7 +378,7 @@ fn quote<T: Transport>(
         &mut Auth::Password(b""),
     )?;
     // PCRs 0..=7 of the SHA-256 bank.
-    let sel = PcrSelectionList(vec![PcrSelection { hash: Alg::SHA256, select: vec![0xFF, 0, 0] }]);
+    let sel = PcrSelectionList(vec![PcrSelection::new(Alg::SHA256, vec![0xFF, 0, 0])]);
 
     let q = tpm.quote(
         ak.handle,

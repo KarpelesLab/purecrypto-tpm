@@ -115,10 +115,7 @@ fn seal<T: Transport>(
         .create(
             parent.handle,
             parent.name.as_slice(),
-            &SensitiveCreate {
-                user_auth: Buffer::from(auth),
-                data: Buffer::from(secret),
-            },
+            &SensitiveCreate::new(Buffer::from(auth), Buffer::from(secret)),
             template,
             &mut Auth::Password(b""),
         )
@@ -544,10 +541,7 @@ fn ek_policy_secret_authorizes_ek_as_parent() {
     assert_eq!(rc_base(&e), RC_POLICY_FAIL, "{e}");
 
     let secret = b"sealed under the EK";
-    let sensitive = SensitiveCreate {
-        user_auth: Buffer::from(&b"child"[..]),
-        data: Buffer::from(&secret[..]),
-    };
+    let sensitive = SensitiveCreate::new(Buffer::from(&b"child"[..]), Buffer::from(&secret[..]));
     tpm.policy_secret(
         &mut pol,
         Handle(rh::ENDORSEMENT),
@@ -1630,10 +1624,7 @@ fn policy_template_limits_create() {
             &mut Auth::Password(b""),
         )
         .expect("create_primary");
-    let sens = SensitiveCreate {
-        user_auth: Buffer::empty(),
-        data: Buffer::from(&b"templated child"[..]),
-    };
+    let sens = SensitiveCreate::new(Buffer::empty(), Buffer::from(&b"templated child"[..]));
     let mut s = policy_session(&mut tpm);
     tpm.policy_template(&mut s, &th).unwrap();
     let mut auth = Auth::Session {

@@ -52,9 +52,9 @@ fn connect_clean() -> Option<(Sim, std::sync::MutexGuard<'static, ()>)> {
 /// `unique` feeds the primary-key derivation, so a different value gives a
 /// different parent seed.
 fn derivation_parent(unique: &[u8]) -> Public {
-    Public {
-        name_alg: Alg::SHA256,
-        attributes: ObjectAttributes(
+    Public::new(
+        Alg::SHA256,
+        ObjectAttributes(
             ObjectAttributes::FIXED_TPM
                 | ObjectAttributes::FIXED_PARENT
                 | ObjectAttributes::SENSITIVE_DATA_ORIGIN
@@ -62,15 +62,14 @@ fn derivation_parent(unique: &[u8]) -> Public {
                 | ObjectAttributes::RESTRICTED
                 | ObjectAttributes::DECRYPT,
         ),
-        auth_policy: Buffer::empty(),
-        parameters: PublicParms::KeyedHash {
+        PublicParms::KeyedHash {
             scheme: KeyedHashScheme::Xor {
                 hash: Alg::SHA256,
                 kdf: Alg::KDF1_SP800_108,
             },
         },
-        unique: PublicId::KeyedHash(Buffer::from(unique)),
-    }
+        PublicId::KeyedHash(Buffer::from(unique)),
+    )
 }
 
 /// Creates a derivation parent as a primary object under the owner

@@ -69,10 +69,7 @@ fn main() -> Result<(), Error> {
         let blob = tpm.create(
             srk.handle,
             srk.name.as_slice(),
-            &SensitiveCreate {
-                user_auth: Buffer::empty(),
-                data: Buffer::from(&secret[..]),
-            },
+            &SensitiveCreate::new(Buffer::empty(), Buffer::from(&secret[..])),
             &template,
             &mut Auth::Password(b""),
         )?;

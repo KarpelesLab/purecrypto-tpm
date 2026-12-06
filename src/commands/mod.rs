@@ -160,6 +160,7 @@ public_area_accessor!(
 
 /// The outcome of `TPM2_PCR_Read`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PcrReadResult {
     /// The PCR update counter at read time.
     pub update_counter: u32,

@@ -136,6 +136,7 @@ impl Unmarshal for Buffer {
 /// `key_bits`/`mode` are ignored when marshalling (and read back as `0` /
 /// `TPM_ALG_NULL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SymDefObject {
     /// The symmetric algorithm (`TPMI_ALG_SYM_OBJECT`: `TPM_ALG_AES`,
     /// `TPM_ALG_SM4`, `TPM_ALG_CAMELLIA`, or `TPM_ALG_NULL` for none).
@@ -148,6 +149,15 @@ pub struct SymDefObject {
 }
 
 impl SymDefObject {
+    /// `algorithm` with a `key_bits`-bit key in block mode `mode`.
+    pub const fn new(algorithm: Alg, key_bits: u16, mode: Alg) -> Self {
+        SymDefObject {
+            algorithm,
+            key_bits,
+            mode,
+        }
+    }
+
     /// AES-128 in CFB mode: the standard child-protection cipher for a
     /// storage parent.
     pub const fn aes128_cfb() -> Self {
@@ -735,6 +745,7 @@ impl Marshal for PublicId {
 /// An ECC public key borrowed from a [`Public`] area (see
 /// [`Public::ecc_public_key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EccPublicKey<'a> {
     /// `TPM_ECC_CURVE` of the key (see [`ecc_curve`]).
     pub curve: u16,
@@ -747,6 +758,7 @@ pub struct EccPublicKey<'a> {
 /// An RSA public key borrowed from a [`Public`] area (see
 /// [`Public::rsa_public_key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RsaPublicKey<'a> {
     /// Big-endian modulus.
     pub modulus: &'a [u8],
@@ -775,6 +787,7 @@ pub const EK_POLICY_A_SHA256: [u8; 32] = [
 /// [`Public::from_bytes`]. Use [`Public::wrap_2b`] to emit the `TPM2B_PUBLIC`
 /// (size-prefixed) form that commands expect.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Public {
     /// Name algorithm: the hash that computes this object's Name.
     pub name_alg: Alg,
@@ -815,6 +828,26 @@ impl Unmarshal for Public {
 }
 
 impl Public {
+    /// A public area from its parts, with an empty
+    /// [`auth_policy`](Self::auth_policy) (assign the field to set one).
+    /// `unique` must be the [`PublicId`] variant matching `parameters`;
+    /// the template constructors ([`Public::rsa_storage_parent`], …)
+    /// cover the usual objects.
+    pub fn new(
+        name_alg: Alg,
+        attributes: ObjectAttributes,
+        parameters: PublicParms,
+        unique: PublicId,
+    ) -> Self {
+        Public {
+            name_alg,
+            attributes,
+            auth_policy: Buffer::empty(),
+            parameters,
+            unique,
+        }
+    }
+
     /// The object type (`TPM_ALG_RSA`, `TPM_ALG_ECC`, `TPM_ALG_KEYEDHASH` or
     /// `TPM_ALG_SYMCIPHER`), as implied by [`parameters`](Self::parameters).
     pub const fn object_type(&self) -> Alg {
@@ -1296,6 +1329,7 @@ impl Marshal for Template {
 /// The blob is integrity-protected and encrypted by the TPM. Use
 /// [`Marshal::to_bytes`] and [`Context::from_bytes`] to store it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Context {
     /// The context sequence number (anti-replay for sessions).
     pub sequence: u64,
@@ -1310,6 +1344,17 @@ pub struct Context {
 }
 
 impl Context {
+    /// A context from its parts, e.g. ones stored separately; the TPM
+    /// checks the integrity of `blob` when it is loaded.
+    pub fn new(sequence: u64, saved_handle: Handle, hierarchy: Handle, blob: Buffer) -> Self {
+        Context {
+            sequence,
+            saved_handle,
+            hierarchy,
+            blob,
+        }
+    }
+
     /// Parses a marshalled `TPMS_CONTEXT`, which must fill `bytes` exactly.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes);
@@ -1344,6 +1389,7 @@ impl Unmarshal for Context {
 /// `TPMS_SENSITIVE_CREATE` — the caller-supplied secret half at creation: an
 /// auth value and (for sealed data) the data to protect.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SensitiveCreate {
     /// The object's auth value (`TPM2B_AUTH`).
     pub user_auth: Buffer,
@@ -1353,6 +1399,12 @@ pub struct SensitiveCreate {
 }
 
 impl SensitiveCreate {
+    /// An auth value and data to seal (empty `data` for a key whose secret
+    /// the TPM generates). [`Default`] gives both empty.
+    pub fn new(user_auth: Buffer, data: Buffer) -> Self {
+        SensitiveCreate { user_auth, data }
+    }
+
     /// Emits the `TPM2B_SENSITIVE_CREATE` form: a `UINT16` size prefix over the
     /// marshalled `TPMS_SENSITIVE_CREATE`.
     pub fn wrap_2b(&self, out: &mut Vec<u8>) {
@@ -1365,6 +1417,7 @@ impl SensitiveCreate {
 
 /// One `TPMS_PCR_SELECTION`: a bank (`hash`) plus a bitmap selecting PCRs.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PcrSelection {
     /// The PCR bank's hash algorithm.
     pub hash: Alg,
@@ -1373,6 +1426,12 @@ pub struct PcrSelection {
 }
 
 impl PcrSelection {
+    /// A selection over bank `hash` with the raw bitmap `select` (PCR *n* is
+    /// bit `n & 7` of byte `n >> 3`; TPMs expect at least 3 bytes).
+    pub fn new(hash: Alg, select: Vec<u8>) -> Self {
+        PcrSelection { hash, select }
+    }
+
     /// Builds a selection over a single PCR index in the given bank.
     pub fn single(hash: Alg, pcr: u8) -> Self {
         let byte = (pcr / 8) as usize;

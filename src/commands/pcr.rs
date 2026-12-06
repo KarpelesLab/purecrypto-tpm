@@ -226,6 +226,7 @@ const MAX_EVENT_SIZE: usize = 1024;
 
 /// `TPMT_HA` — a digest tagged with its hash algorithm (Part 2, §10.3.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TaggedDigest {
     /// `hashAlg`.
     pub alg: Alg,

@@ -396,10 +396,7 @@ fn run<T: Transport>(tpm: &mut Tpm<T>, which: u8, auth: &mut Auth<'_>) {
         2 => touch(&tpm.nv_change_auth(&idx, b"nv-new\0", auth)),
         3 => touch(&tpm.clear(Handle(rh::LOCKOUT), auth)),
         4 => {
-            let sens = SensitiveCreate {
-                user_auth: Buffer(b"a".to_vec()),
-                data: Buffer::empty(),
-            };
+            let sens = SensitiveCreate::new(Buffer(b"a".to_vec()), Buffer::empty());
             let r = tpm.create_primary(
                 Handle(rh::OWNER),
                 &sens,

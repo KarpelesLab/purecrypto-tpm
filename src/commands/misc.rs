@@ -33,6 +33,7 @@ use crate::types::structures::{Buffer, PcrSelectionList, PublicParms};
 /// undecoded `capabilityData` bytes (a `TPMU_CAPABILITIES`, which callers parse
 /// per the capability requested, e.g. with [`CapabilityData::decode`]).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CapabilityData {
     /// `true` if the TPM has more entries than it returned.
     pub more: bool,
@@ -53,6 +54,7 @@ impl CapabilityData {
 /// `TPMS_CLOCK_INFO` — the TPM's clock and reset/restart counters
 /// (Part 2, §10.11.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ClockInfo {
     /// `clock` — milliseconds the TPM has been powered since it was last
     /// cleared (advanced by `TPM2_ClockSet`).
@@ -80,6 +82,7 @@ impl Unmarshal for ClockInfo {
 
 /// `TPMS_TIME_INFO` — as returned by `TPM2_ReadClock` (Part 2, §10.11.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct TimeInfo {
     /// `time` — milliseconds since the last `TPM_Init`.
     pub time: u64,
@@ -98,6 +101,7 @@ impl Unmarshal for TimeInfo {
 
 /// The outcome of `TPM2_GetTestResult` (Part 3, §10.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TestResult {
     /// `outData` — vendor-specific test diagnostics.
     pub out_data: Buffer,
@@ -118,6 +122,7 @@ impl Unmarshal for TestResult {
 /// `TPMT_TK_HASHCHECK` — a ticket proving the TPM computed a digest over data
 /// that did not start with `TPM_GENERATED_VALUE` (Part 2, §10.7.6).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HashcheckTicket {
     /// `tag` — `TPM_ST_HASHCHECK`.
     pub tag: u16,
@@ -140,6 +145,7 @@ impl Unmarshal for HashcheckTicket {
 
 /// The outcome of `TPM2_Hash` (Part 3, §15.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HashResult {
     /// `outHash` — the digest.
     pub digest: Buffer,

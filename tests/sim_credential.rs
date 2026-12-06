@@ -76,10 +76,7 @@ fn storage_parent(tpm: &mut Tpm<SimulatorTransport>, template: &Public) -> Loade
     let r = tpm
         .create_primary(
             Handle(rh::OWNER),
-            &SensitiveCreate {
-                user_auth: Buffer::from(PARENT_AUTH),
-                data: Buffer::empty(),
-            },
+            &SensitiveCreate::new(Buffer::from(PARENT_AUTH), Buffer::empty()),
             template,
             &mut Auth::Password(b""),
         )
@@ -93,10 +90,7 @@ fn storage_parent(tpm: &mut Tpm<SimulatorTransport>, template: &Public) -> Loade
 
 /// Creates and loads a child of `parent` with auth value [`OBJECT_AUTH`].
 fn child(tpm: &mut Tpm<SimulatorTransport>, parent: &Loaded, template: &Public) -> Loaded {
-    let sens = SensitiveCreate {
-        user_auth: Buffer::from(OBJECT_AUTH),
-        data: Buffer::empty(),
-    };
+    let sens = SensitiveCreate::new(Buffer::from(OBJECT_AUTH), Buffer::empty());
     let c = tpm
         .create(
             parent.handle,
@@ -555,10 +549,7 @@ fn prove_decrypt_key(tpm: &mut Tpm<SimulatorTransport>, key: &Loaded, parent: &L
         .create(
             parent.handle,
             parent.name.as_slice(),
-            &SensitiveCreate {
-                user_auth: Buffer::from(OBJECT_AUTH),
-                data: Buffer::from(&sealed[..]),
-            },
+            &SensitiveCreate::new(Buffer::from(OBJECT_AUTH), Buffer::from(&sealed[..])),
             &Public::sealed_data(Alg::SHA256),
             &mut Auth::Password(PARENT_AUTH),
         )
@@ -777,19 +768,18 @@ fn import_ecc_p256_keys() {
 
 /// An unrestricted RSA-2048 decryption key template (OAEP chosen per use).
 fn rsa_decrypt_template() -> Public {
-    Public {
-        name_alg: Alg::SHA256,
-        attributes: ObjectAttributes::empty()
+    Public::new(
+        Alg::SHA256,
+        ObjectAttributes::empty()
             .with(ObjectAttributes::USER_WITH_AUTH | ObjectAttributes::DECRYPT),
-        auth_policy: Buffer::empty(),
-        parameters: PublicParms::Rsa {
+        PublicParms::Rsa {
             symmetric: SymDefObject::null(),
             scheme: AsymScheme::Null,
             key_bits: 2048,
             exponent: 0,
         },
-        unique: PublicId::Rsa(Buffer::empty()),
-    }
+        PublicId::Rsa(Buffer::empty()),
+    )
 }
 
 /// A host-generated RSA-2048 key, imported both as a signing key and as a

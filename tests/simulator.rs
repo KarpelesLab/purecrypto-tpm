@@ -75,10 +75,7 @@ fn seal_unseal_password() {
     let mut template = Public::sealed_data(Alg::SHA256);
     template.attributes = ObjectAttributes(template.attributes.0 | ObjectAttributes::NO_DA);
     let secret = b"password-sealed secret";
-    let sensitive = SensitiveCreate {
-        user_auth: Buffer::from(&b"seal-pw"[..]),
-        data: Buffer::from(&secret[..]),
-    };
+    let sensitive = SensitiveCreate::new(Buffer::from(&b"seal-pw"[..]), Buffer::from(&secret[..]));
 
     let blob = tpm
         .create(
@@ -137,10 +134,7 @@ fn seal_unseal_hmac_session() {
         .expect("create_primary");
 
     let secret = b"hmac-session sealed secret";
-    let sensitive = SensitiveCreate {
-        user_auth: Buffer::from(&b"sk"[..]),
-        data: Buffer::from(&secret[..]),
-    };
+    let sensitive = SensitiveCreate::new(Buffer::from(&b"sk"[..]), Buffer::from(&secret[..]));
 
     let blob = tpm
         .create(

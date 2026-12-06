@@ -247,6 +247,7 @@ impl Unmarshal for NvAttributes {
 /// [`marshal_2b`](Self::marshal_2b) / [`unmarshal_2b`](Self::unmarshal_2b)
 /// handle the `TPM2B_NV_PUBLIC` size-prefixed form (§13.6).
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct NvPublic {
     /// The index handle (`0x01xxxxxx`).
     pub nv_index: Handle,

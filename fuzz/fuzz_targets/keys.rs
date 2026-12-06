@@ -126,10 +126,7 @@ fn signature(p: &mut Picker<'_>) -> Signature {
 }
 
 fn point(p: &mut Picker<'_>) -> EccPoint {
-    EccPoint {
-        x: Buffer(p.bytes(70).to_vec()),
-        y: Buffer(p.bytes(70).to_vec()),
-    }
+    EccPoint::new(Buffer(p.bytes(70).to_vec()), Buffer(p.bytes(70).to_vec()))
 }
 
 fuzz_target!(|data: &[u8]| {

@@ -40,10 +40,7 @@ struct Evidence {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // PCRs 0, 7 and 16 of the SHA-256 bank: bitmap bytes 0x81 (PCR 0 and 7),
     // 0x00, 0x01 (PCR 16 is bit 0 of byte 2).
-    let sel = PcrSelectionList(vec![PcrSelection {
-        hash: Alg::SHA256,
-        select: vec![0x81, 0x00, 0x01],
-    }]);
+    let sel = PcrSelectionList(vec![PcrSelection::new(Alg::SHA256, vec![0x81, 0x00, 0x01])]);
 
     // The verifier's freshness nonce: any unpredictable bytes.
     let mut nonce = [0u8; 16];

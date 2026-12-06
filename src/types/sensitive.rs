@@ -111,6 +111,7 @@ impl core::fmt::Debug for SensitiveComposite {
 ///
 /// The buffers are wiped when the value is dropped.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Sensitive {
     /// The object's auth value.
     pub auth_value: Buffer,
@@ -121,6 +122,16 @@ pub struct Sensitive {
 }
 
 impl Sensitive {
+    /// A sensitive area from its parts; the object type follows from
+    /// `sensitive`.
+    pub fn new(auth_value: Buffer, seed_value: Buffer, sensitive: SensitiveComposite) -> Self {
+        Sensitive {
+            auth_value,
+            seed_value,
+            sensitive,
+        }
+    }
+
     /// The object type (`sensitiveType`), as implied by
     /// [`sensitive`](Self::sensitive).
     pub const fn object_type(&self) -> Alg {

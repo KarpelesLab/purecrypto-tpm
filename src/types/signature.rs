@@ -386,6 +386,7 @@ impl Unmarshal for Signature {
 /// restricted key), that a signature verified (verified), or that it created
 /// an object (creation, consumed by `TPM2_CertifyCreation`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Ticket {
     /// The structure tag: [`st::HASHCHECK`], [`st::VERIFIED`] or
     /// [`st::CREATION`].
@@ -397,6 +398,15 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// A ticket from its parts (e.g. one stored after the TPM issued it).
+    pub fn new(tag: u16, hierarchy: Handle, digest: Buffer) -> Self {
+        Ticket {
+            tag,
+            hierarchy,
+            digest,
+        }
+    }
+
     /// The "null" hash-check ticket (`TPM_ST_HASHCHECK`, `TPM_RH_NULL`, empty
     /// digest): what `TPM2_Sign` takes with an unrestricted key.
     pub fn null_hashcheck() -> Self {
@@ -456,6 +466,7 @@ impl Unmarshal for Ticket {
 /// §11.2.5.2). Commands exchange it as a `TPM2B_ECC_POINT` (see
 /// [`wrap_2b`](Self::wrap_2b) / [`unmarshal_2b`](Self::unmarshal_2b)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EccPoint {
     /// X coordinate.
     pub x: Buffer,
@@ -464,6 +475,11 @@ pub struct EccPoint {
 }
 
 impl EccPoint {
+    /// The point `(x, y)`, coordinates big-endian.
+    pub fn new(x: Buffer, y: Buffer) -> Self {
+        EccPoint { x, y }
+    }
+
     /// Whether both coordinates are empty: the "no point" a TPM returns for
     /// an output it did not compute (e.g. `K` and `L` of a `TPM2_Commit`
     /// without `s2`), and what [`Default`] gives. It marshals as

@@ -263,6 +263,7 @@ pub fn make_credential(
 /// `encryption_key` is secret (it unlocks the inner wrapper) and is wiped on
 /// drop.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ImportBlob {
     /// The object's public area (`objectPublic`). Its Name binds every layer
     /// of wrapping.
@@ -278,6 +279,28 @@ pub struct ImportBlob {
     /// The inner-wrapper cipher (`symmetricAlg`);
     /// [`SymDefObject::null`] if there is no inner wrapper.
     pub symmetric_alg: SymDefObject,
+}
+
+impl ImportBlob {
+    /// The `TPM2_Import` inputs from their parts, e.g. from a
+    /// [`DuplicateResult`](crate::commands::DuplicateResult) and the
+    /// duplicated object's public area. Use [`Buffer::empty`] and
+    /// [`SymDefObject::null`] for an absent wrapper layer.
+    pub fn new(
+        public: Public,
+        duplicate: Buffer,
+        in_sym_seed: Buffer,
+        encryption_key: Buffer,
+        symmetric_alg: SymDefObject,
+    ) -> Self {
+        ImportBlob {
+            public,
+            duplicate,
+            in_sym_seed,
+            encryption_key,
+            symmetric_alg,
+        }
+    }
 }
 
 impl Drop for ImportBlob {

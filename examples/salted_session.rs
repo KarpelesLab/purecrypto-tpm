@@ -61,10 +61,7 @@ fn main() -> Result<(), purecrypto_tpm::Error> {
         let blob = tpm.create(
             srk.handle,
             srk.name.as_slice(),
-            &SensitiveCreate {
-                user_auth: Buffer::from(&seal_auth[..]),
-                data: Buffer::from(&secret[..]),
-            },
+            &SensitiveCreate::new(Buffer::from(&seal_auth[..]), Buffer::from(&secret[..])),
             &Public::sealed_data(Alg::SHA256),
             &mut Auth::Session {
                 session: &mut sess,

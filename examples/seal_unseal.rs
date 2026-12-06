@@ -29,10 +29,8 @@ fn main() -> Result<(), purecrypto_tpm::Error> {
         )?;
         println!("storage parent: {:?}", parent.handle);
 
-        let sensitive = SensitiveCreate {
-            user_auth: Buffer::from(&seal_auth[..]),
-            data: Buffer::from(&secret[..]),
-        };
+        let sensitive =
+            SensitiveCreate::new(Buffer::from(&seal_auth[..]), Buffer::from(&secret[..]));
         let blob = tpm.create(
             parent.handle,
             parent.name.as_slice(),

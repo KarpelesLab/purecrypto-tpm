@@ -86,18 +86,15 @@ fn ecc_with(mut template: Public, scheme: AsymScheme, curve: u16) -> Public {
 fn ecc_point(key: &CreatePrimaryResult) -> EccPoint {
     let public = key.public_area().unwrap();
     let k = public.ecc_public_key().unwrap();
-    EccPoint {
-        x: Buffer::from(k.x),
-        y: Buffer::from(k.y),
-    }
+    EccPoint::new(Buffer::from(k.x), Buffer::from(k.y))
 }
 
 fn host_point(sec1: &[u8]) -> EccPoint {
     let flen = (sec1.len() - 1) / 2;
-    EccPoint {
-        x: Buffer::from(&sec1[1..1 + flen]),
-        y: Buffer::from(&sec1[1 + flen..]),
-    }
+    EccPoint::new(
+        Buffer::from(&sec1[1..1 + flen]),
+        Buffer::from(&sec1[1 + flen..]),
+    )
 }
 
 fn to_host(p: &EccPoint) -> BoxedEcdsaPublicKey {
@@ -674,10 +671,7 @@ fn encrypt_decrypt_v1_matches_host_aes_cfb() {
     let key = primary_with(
         &mut tpm,
         &template,
-        &SensitiveCreate {
-            user_auth: Buffer::empty(),
-            data: Buffer::from(&aes_key[..]),
-        },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(&aes_key[..])),
     );
     let iv = [9u8; 16];
     let plain = b"EncryptDecrypt v1 puts the data last".to_vec();

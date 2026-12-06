@@ -264,10 +264,7 @@ fn hmac_matches_host() {
         &mut tpm,
         rh::OWNER,
         &template,
-        &SensitiveCreate {
-            user_auth: Buffer::empty(),
-            data: Buffer::from(&hmac_key[..]),
-        },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(&hmac_key[..])),
     );
 
     let data = b"message to authenticate";
@@ -332,10 +329,7 @@ fn ecdh_matches_host() {
     let z_host = eph.diffie_hellman(&peer).unwrap();
 
     let eph_pub = eph.public_key().to_sec1();
-    let in_point = EccPoint {
-        x: Buffer::from(&eph_pub[1..33]),
-        y: Buffer::from(&eph_pub[33..]),
-    };
+    let in_point = EccPoint::new(Buffer::from(&eph_pub[1..33]), Buffer::from(&eph_pub[33..]));
     let z_tpm = tpm
         .ecdh_zgen(key.handle, key.name.as_slice(), &in_point, &mut pw())
         .expect("ZGen");
@@ -424,10 +418,7 @@ fn encrypt_decrypt2_matches_host_aes_cfb() {
         &mut tpm,
         rh::OWNER,
         &template,
-        &SensitiveCreate {
-            user_auth: Buffer::empty(),
-            data: Buffer::from(&aes_key[..]),
-        },
+        &SensitiveCreate::new(Buffer::empty(), Buffer::from(&aes_key[..])),
     );
 
     let iv = [7u8; 16];
@@ -480,10 +471,7 @@ fn quote_and_verify(tpm: &mut Sim, template: &Public) {
     tpm.pcr_extend(16, &[(Alg::SHA256, &sha256(b"measurement"))], &mut pw())
         .expect("extend");
 
-    let sel = PcrSelectionList(vec![PcrSelection {
-        hash: Alg::SHA256,
-        select: vec![0x01, 0x00, 0x81],
-    }]);
+    let sel = PcrSelectionList(vec![PcrSelection::new(Alg::SHA256, vec![0x01, 0x00, 0x81])]);
     let read = tpm.pcr_read(&sel).expect("pcr_read");
     assert_eq!(read.values.len(), 3);
 
@@ -730,10 +718,7 @@ fn primary_with_auth(
         tpm,
         hierarchy,
         template,
-        &SensitiveCreate {
-            user_auth: Buffer::from(auth),
-            data: Buffer::empty(),
-        },
+        &SensitiveCreate::new(Buffer::from(auth), Buffer::empty()),
     )
 }
 
