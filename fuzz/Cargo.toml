@@ -7,10 +7,25 @@
 #   cd fuzz && cargo +nightly fuzz run unmarshal -- -max_total_time=60
 #
 # Targets:
-#   unmarshal  - the marshal `Reader` and every `Unmarshal` impl
-#   capability - `TPM2_GetCapability` response decoding
-#   response   - full response unframing (`Tpm::run`) behind real commands,
-#                via an in-memory transport that replies with the fuzz input
+#   unmarshal         - the marshal `Reader` and every `Unmarshal` impl, with
+#                       re-marshal round trips
+#   capability        - `TPM2_GetCapability` response decoding
+#   structures        - the `from_bytes` / `unmarshal_2b` parsers (public
+#                       area, context, NV public, sensitive, attest,
+#                       signature, ECC point) and the host logic on top
+#   keys              - host-side crypto over parsed TPM keys: signature,
+#                       quote/attestation and ECDAA verification, salt
+#                       encryption, credential and import-blob wrapping
+#   response          - full response unframing (`Tpm::run`) behind the misc,
+#                       PCR, capability, hierarchy, DA, admin, audit, context
+#                       and session-start commands, via a scripted transport
+#   response_objects  - the same for the object, NV, credential, duplication,
+#                       sign, attestation and crypto commands
+#   response_policy   - the same for the policy commands
+#   response_sessions - the response authorization area with HMAC/policy
+#                       sessions: HMAC check, nonce update, parameter
+#                       decryption and audit digests, against a harness that
+#                       computes valid response HMACs
 
 [package]
 name = "purecrypto-tpm-fuzz"
@@ -23,6 +38,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+# The crypto crate the library itself uses (already in its dependency tree):
+# the session target computes response HMACs and encrypts parameters with it.
+purecrypto = { version = "0.10", default-features = false, features = ["alloc", "hash", "cipher", "rng"] }
 
 # No default features: the fuzzed code is the no_std core, and without `std`
 # the transient-warning retry loop does not sleep, keeping executions fast.
@@ -48,8 +66,43 @@ doc = false
 bench = false
 
 [[bin]]
+name = "structures"
+path = "fuzz_targets/structures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "response"
 path = "fuzz_targets/response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response_objects"
+path = "fuzz_targets/response_objects.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response_policy"
+path = "fuzz_targets/response_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keys"
+path = "fuzz_targets/keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response_sessions"
+path = "fuzz_targets/response_sessions.rs"
 test = false
 doc = false
 bench = false
