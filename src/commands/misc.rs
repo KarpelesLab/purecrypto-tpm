@@ -535,8 +535,16 @@ impl<T: Transport> Tpm<T> {
     /// `ht::PERSISTENT` for persistent objects or `ht::TRANSIENT` for loaded
     /// ones — following `moreData`. Only handles of that `TPM_HT` type are
     /// returned.
+    ///
+    /// The two session ranges are special (Part 2, §7.2; Part 3, §30.2):
+    /// `ht::LOADED_SESSION` lists every *loaded* session and
+    /// `ht::SAVED_SESSION` every *context-saved* one, each reported with its
+    /// session type — `0x02` for HMAC sessions, `0x03` for policy sessions —
+    /// so both types are returned for either range.
     pub fn list_handles(&mut self, range_start: u32) -> Result<Vec<Handle>> {
         let ty = Handle(range_start).handle_type();
+        let session_range = matches!(ty, 0x02 | 0x03);
+        let range_base = range_start & 0xFF00_0000;
         self.collect_paged(
             cap::HANDLES,
             range_start,
@@ -544,8 +552,23 @@ impl<T: Transport> Tpm<T> {
                 Capabilities::Handles(v) => Some(v),
                 _ => None,
             },
-            |h: &Handle| h.raw(),
-            |h| h.handle_type() == ty,
+            // Continue within the requested range: a policy session's
+            // `0x03` type bits would otherwise move a loaded-session listing
+            // into the saved-session range.
+            move |h: &Handle| {
+                if session_range {
+                    range_base | (h.raw() & 0x00FF_FFFF)
+                } else {
+                    h.raw()
+                }
+            },
+            move |h| {
+                if session_range {
+                    matches!(h.handle_type(), 0x02 | 0x03)
+                } else {
+                    h.handle_type() == ty
+                }
+            },
         )
     }
 

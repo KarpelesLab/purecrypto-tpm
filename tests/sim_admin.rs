@@ -17,6 +17,8 @@
 
 mod common;
 
+use common::connect;
+
 use purecrypto_tpm::commands::hierarchy::HierarchyEnable;
 use purecrypto_tpm::commands::misc::ClockAdjust;
 use purecrypto_tpm::policy::PolicyBuilder;
@@ -24,13 +26,11 @@ use purecrypto_tpm::session::SessionOptions;
 use purecrypto_tpm::transport::{SimulatorTransport, Transport};
 use purecrypto_tpm::types::capability::Capabilities;
 use purecrypto_tpm::types::constants::{
-    Alg, cap, cc, ht, pt, pt_pcr, rh, tpma_permanent, tpma_startup_clear,
+    Alg, cap, cc, pt, pt_pcr, rh, tpma_permanent, tpma_startup_clear,
 };
 use purecrypto_tpm::types::handles::Handle;
 use purecrypto_tpm::types::structures::{Buffer, Public, SensitiveCreate};
 use purecrypto_tpm::{Auth, Error, Result, Session, Tpm};
-
-use std::sync::MutexGuard;
 
 const OWNER: Handle = Handle(rh::OWNER);
 const ENDORSEMENT: Handle = Handle(rh::ENDORSEMENT);
@@ -47,23 +47,6 @@ const RC_BAD_AUTH: u32 = 0x0A2;
 const RC_POLICY_FAIL: u32 = 0x09D;
 /// `TPM_RC_PP`.
 const RC_PP: u32 = 0x090;
-
-/// [`common::connect`], then flush loaded *policy* sessions too:
-/// `TPM_CAP_HANDLES` from `TPM_HT_LOADED_SESSION` lists them with their
-/// `0x03` handle type, which `Tpm::list_handles` (and so the common
-/// cleanup) filters out, so a policy session leaked by a failed run would
-/// otherwise keep a session slot.
-fn connect() -> Option<(Tpm<SimulatorTransport>, MutexGuard<'static, ()>)> {
-    let (mut tpm, guard) = common::connect()?;
-    if let Ok(page) = tpm.get_capability_decoded(cap::HANDLES, ht::LOADED_SESSION, 64)
-        && let Capabilities::Handles(handles) = page.capabilities
-    {
-        for h in handles {
-            let _ = tpm.flush_context(h);
-        }
-    }
-    Some((tpm, guard))
-}
 
 fn rc_base<T: core::fmt::Debug>(r: &Result<T>) -> u32 {
     match r {

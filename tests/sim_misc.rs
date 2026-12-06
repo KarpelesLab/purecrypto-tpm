@@ -10,6 +10,7 @@ mod common;
 
 use common::connect;
 use purecrypto_tpm::Auth;
+use purecrypto_tpm::session::SessionOptions;
 use purecrypto_tpm::types::capability::{AlgorithmAttributes, Capabilities};
 use purecrypto_tpm::types::constants::{Alg, cap, cc, ht, pt, pt_pcr, rh};
 use purecrypto_tpm::types::handles::Handle;
@@ -250,4 +251,32 @@ fn pcr_event_with_hmac_session() {
     )
     .expect("pcr_reset over HMAC session");
     tpm.flush_context(sess.handle).unwrap();
+}
+
+/// `list_handles(ht::LOADED_SESSION)` reports policy sessions (handle type
+/// `0x03`) as well as HMAC sessions (`0x02`), and paging past a policy
+/// session stays in the loaded-session range.
+#[test]
+fn list_handles_includes_policy_sessions() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let opts = SessionOptions::new(Alg::SHA256);
+    let policy = tpm.start_policy_session(&opts).expect("policy session");
+    let hmac = tpm.start_session(&opts).expect("hmac session");
+    let (ph, hh) = (policy.handle, hmac.handle);
+    assert_eq!(ph.handle_type(), 0x03);
+    assert_eq!(hh.handle_type(), 0x02);
+
+    let loaded = tpm.list_handles(ht::LOADED_SESSION).expect("loaded");
+    assert!(loaded.contains(&ph), "policy session missing: {loaded:x?}");
+    assert!(loaded.contains(&hh), "HMAC session missing: {loaded:x?}");
+    // Nothing is context-saved, so neither shows up as saved.
+    let saved = tpm.list_handles(ht::SAVED_SESSION).expect("saved");
+    assert!(!saved.contains(&ph) && !saved.contains(&hh));
+
+    tpm.flush_session(policy).expect("flush policy");
+    tpm.flush_session(hmac).expect("flush hmac");
+    let loaded = tpm.list_handles(ht::LOADED_SESSION).expect("loaded");
+    assert!(!loaded.contains(&ph) && !loaded.contains(&hh));
 }
