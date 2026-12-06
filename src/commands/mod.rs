@@ -5,22 +5,28 @@
 //! [`session`] (start/flush authorization sessions), [`object`] (the
 //! create / load / unseal object lifecycle, `ReadPublic`, `ObjectChangeAuth`,
 //! `LoadExternal`), [`context`] (context save/load, persistence via
-//! `EvictControl`), [`hierarchy`] (`HierarchyChangeAuth`, `Clear`) and [`nv`]
-//! (NV index storage). The methods marshal the parameter area, call
-//! [`Tpm::run`](crate::Tpm), and unmarshal the reply into the result types
-//! defined here.
+//! `EvictControl`), [`hierarchy`] (`HierarchyChangeAuth`, `Clear`), [`nv`]
+//! (NV index storage), [`sign`] (signing, verification, hashing, HMAC and
+//! sequences), [`crypto_ops`] (ECDH, RSA and symmetric encryption) and
+//! [`attest`] (quotes and certifications). The methods marshal the parameter
+//! area, call [`Tpm::run`](crate::Tpm), and unmarshal the reply into the
+//! result types defined here (or next to the command, for the newer areas).
 
 use crate::error::Result;
 use crate::types::handles::Handle;
+use crate::types::signature::Ticket;
 use crate::types::structures::{Buffer, Public};
 
+pub mod attest;
 pub mod context;
+pub mod crypto_ops;
 pub mod hierarchy;
 pub mod misc;
 pub mod nv;
 pub mod object;
 pub mod pcr;
 pub mod session;
+pub mod sign;
 
 /// The outcome of `TPM2_CreatePrimary`: the loaded primary's transient handle,
 /// its Name, and the public area (kept verbatim for callers that want it).
@@ -36,6 +42,15 @@ pub struct CreatePrimaryResult {
     pub name: Buffer,
     /// The `TPMT_PUBLIC` bytes (inner, unprefixed) the TPM returned.
     pub public: Buffer,
+    /// `TPM2B_CREATION_DATA` contents (a marshalled `TPMS_CREATION_DATA`):
+    /// the environment the object was created in.
+    pub creation_data: Buffer,
+    /// `creationHash`: the object's `nameAlg` digest of `creation_data`.
+    pub creation_hash: Buffer,
+    /// The `TPMT_TK_CREATION` ticket that, with `creation_hash`, lets
+    /// [`Tpm::certify_creation`](crate::Tpm::certify_creation) attest the
+    /// object's creation.
+    pub creation_ticket: Ticket,
 }
 
 /// The outcome of `TPM2_Create`: the wrapped private blob and matching public
@@ -49,6 +64,15 @@ pub struct CreateResult {
     pub private: Buffer,
     /// `TPM2B_PUBLIC` inner bytes — the object's public area.
     pub public: Buffer,
+    /// `TPM2B_CREATION_DATA` contents (a marshalled `TPMS_CREATION_DATA`):
+    /// the environment the object was created in.
+    pub creation_data: Buffer,
+    /// `creationHash`: the object's `nameAlg` digest of `creation_data`.
+    pub creation_hash: Buffer,
+    /// The `TPMT_TK_CREATION` ticket that, with `creation_hash`, lets
+    /// [`Tpm::certify_creation`](crate::Tpm::certify_creation) attest the
+    /// object's creation.
+    pub creation_ticket: Ticket,
 }
 
 /// The outcome of `TPM2_Load` and `TPM2_LoadExternal`: the loaded object's

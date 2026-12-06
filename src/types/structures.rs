@@ -86,6 +86,12 @@ impl Buffer {
     }
 }
 
+impl AsRef<[u8]> for Buffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl From<Vec<u8>> for Buffer {
     fn from(v: Vec<u8>) -> Self {
         Buffer(v)
@@ -1414,15 +1420,6 @@ impl Unmarshal for PcrSelectionList {
         }
         Ok(PcrSelectionList(v))
     }
-}
-
-/// Reads past a `TPMT_TK_CREATION` (tag `UINT16`, hierarchy handle `UINT32`,
-/// digest `TPM2B`) without modelling it — we don't use creation tickets yet.
-pub(crate) fn skip_tk_creation(r: &mut Reader<'_>) -> Result<()> {
-    let _tag = r.u16()?;
-    let _hierarchy = r.u32()?;
-    let _digest = r.tpm2b()?;
-    Ok(())
 }
 
 /// Reads a counted (`UINT32`) list of `TPM2B` digests, as in a `PCR_Read`

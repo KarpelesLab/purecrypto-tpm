@@ -17,11 +17,10 @@ use crate::marshal::{Marshal, Reader, marshal_tpm2b};
 use crate::session::permanent_name;
 use crate::tpm::{Auth, Tpm};
 use crate::transport::Transport;
-use crate::types::constants::cc;
+use crate::types::constants::{cc, st};
 use crate::types::handles::Handle;
-use crate::types::structures::{
-    Buffer, PcrSelectionList, Public, SensitiveCreate, Template, skip_tk_creation,
-};
+use crate::types::signature::Ticket;
+use crate::types::structures::{Buffer, PcrSelectionList, Public, SensitiveCreate, Template};
 
 impl<T: Transport> Tpm<T> {
     /// `TPM2_CreatePrimary` — create and load a primary object directly under
@@ -45,15 +44,18 @@ impl<T: Transport> Tpm<T> {
         let handle = resp.handles[0];
         let mut r = Reader::new(&resp.params);
         let out_public = Buffer(r.tpm2b()?.to_vec()); // outPublic
-        let _creation_data = r.tpm2b()?; // creationData
-        let _creation_hash = r.tpm2b()?; // creationHash
-        skip_tk_creation(&mut r)?; // creationTicket
+        let creation_data = Buffer(r.tpm2b()?.to_vec()); // creationData
+        let creation_hash = Buffer(r.tpm2b()?.to_vec()); // creationHash
+        let creation_ticket = Ticket::unmarshal_tagged(&mut r, st::CREATION)?; // creationTicket
         let obj_name = Buffer(r.tpm2b()?.to_vec()); // name
 
         Ok(CreatePrimaryResult {
             handle,
             name: obj_name,
             public: out_public,
+            creation_data,
+            creation_hash,
+            creation_ticket,
         })
     }
 
@@ -61,7 +63,10 @@ impl<T: Transport> Tpm<T> {
     /// (authorized via `auth` with the parent's Name `parent_name`).
     ///
     /// Returns the wrapped private blob and public area to feed to
-    /// [`load`](Tpm::load).
+    /// [`load`](Tpm::load), plus the creation data, hash and ticket that
+    /// [`certify_creation`](Tpm::certify_creation) consumes. Nothing is
+    /// recorded about the creation environment: `outsideInfo` and
+    /// `creationPCR` are sent empty.
     pub fn create(
         &mut self,
         parent: Handle,
@@ -76,7 +81,16 @@ impl<T: Transport> Tpm<T> {
         let mut r = Reader::new(&resp.params);
         let private = Buffer(r.tpm2b()?.to_vec()); // outPrivate
         let public = Buffer(r.tpm2b()?.to_vec()); // outPublic
-        Ok(CreateResult { private, public })
+        let creation_data = Buffer(r.tpm2b()?.to_vec()); // creationData
+        let creation_hash = Buffer(r.tpm2b()?.to_vec()); // creationHash
+        let creation_ticket = Ticket::unmarshal_tagged(&mut r, st::CREATION)?; // creationTicket
+        Ok(CreateResult {
+            private,
+            public,
+            creation_data,
+            creation_hash,
+            creation_ticket,
+        })
     }
 
     /// `TPM2_Load` — load a child object created by [`create`](Tpm::create)
