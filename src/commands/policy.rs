@@ -388,10 +388,7 @@ impl<T: Transport> Tpm<T> {
         offset.marshal(&mut p); // offset
         op.raw().marshal(&mut p); // operation
         let ah = auth_handle.handle(index);
-        let ah_name = match auth_handle {
-            NvAuthHandle::Index => index.name().to_vec(),
-            _ => permanent_name(ah),
-        };
+        let ah_name = auth_handle.name(index);
         let sname = permanent_name(session.handle);
         self.run(
             cc::POLICY_NV,
@@ -548,10 +545,7 @@ impl<T: Transport> Tpm<T> {
     ) -> Result<()> {
         check_policy(session)?;
         let ah = auth_handle.handle(index);
-        let ah_name = match auth_handle {
-            NvAuthHandle::Index => index.name().to_vec(),
-            _ => permanent_name(ah),
-        };
+        let ah_name = auth_handle.name(index);
         let sname = permanent_name(session.handle);
         self.run(
             cc::POLICY_AUTHORIZE_NV,

@@ -11,6 +11,7 @@
 
 use alloc::vec::Vec;
 
+use crate::command::Command;
 use crate::commands::{DuplicateResult, RewrapResult};
 use crate::credential::ImportBlob;
 use crate::error::{Error, Result};
@@ -79,20 +80,15 @@ impl<T: Transport> Tpm<T> {
         symmetric_alg: &SymDefObject,
         auth: &mut Auth<'_>,
     ) -> Result<DuplicateResult> {
-        let mut p = Vec::new();
-        marshal_tpm2b(encryption_key_in, &mut p)
-            .map_err(|_| Error::Usage("encryption key too long"))?; // encryptionKeyIn
-        symmetric_alg.marshal(&mut p); // symmetricAlg
-        let resp = self.run(
-            cc::DUPLICATE,
-            &[object, new_parent],
-            &[object_name, new_parent_name],
-            &p,
-            auth,
-            0,
-        );
-        purecrypto::zeroize::Zeroize::zeroize(&mut p);
-        let resp = resp?;
+        let cmd = Command::duplicate(
+            object,
+            object_name,
+            new_parent,
+            new_parent_name,
+            encryption_key_in,
+            symmetric_alg,
+        )?;
+        let resp = self.run_command(&cmd, auth, 0)?;
         let mut r = Reader::new(&resp.params);
         let encryption_key_out = Buffer(r.tpm2b()?.to_vec()); // encryptionKeyOut
         let duplicate = Buffer(r.tpm2b()?.to_vec()); // duplicate

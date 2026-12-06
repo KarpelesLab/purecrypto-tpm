@@ -86,6 +86,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod command;
 pub mod error;
 pub mod marshal;
 pub mod policy;

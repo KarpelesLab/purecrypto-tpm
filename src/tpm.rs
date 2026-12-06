@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use purecrypto::rng::{CryptoRng, CryptoRngCore, RngCore};
 use purecrypto::zeroize::Zeroizing;
 
+use crate::command::{Command, cp_hash};
 use crate::commands::audit::{CommandAuditTracker, audit_names};
 use crate::error::{Error, Result, TpmRc};
 use crate::marshal::{Marshal, Reader, Unmarshal};
@@ -439,6 +440,26 @@ impl<T: Transport> Tpm<T> {
             }
         }
     }
+
+    /// [`run`](Self::run) for a [`Command`] value: the same handle area,
+    /// Names and parameter bytes whose [`Command::cp_hash`] a policy can
+    /// bind to ahead of time.
+    pub(crate) fn run_command(
+        &mut self,
+        cmd: &Command,
+        auth: &mut Auth<'_>,
+        resp_handles: usize,
+    ) -> Result<RawResponse> {
+        let names = cmd.name_slices();
+        self.run(
+            cmd.code(),
+            cmd.handles(),
+            &names,
+            cmd.params(),
+            auth,
+            resp_handles,
+        )
+    }
 }
 
 /// Validates the authorization area, draws fresh `nonceCaller`s and computes
@@ -714,16 +735,6 @@ fn observe_command_audit(
     };
     let cp = audit.command.as_ref().and_then(|c| c.as_deref());
     t.observe(code, handles, cp, |alg| rp_hash(alg, 0, code, resp_params))
-}
-
-/// `cpHash = H(commandCode || Name(handle)... || parameters)`.
-fn cp_hash(alg: Alg, code: u32, names: &[&[u8]], params: &[u8]) -> Result<Vec<u8>> {
-    let code_be = code.to_be_bytes();
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(names.len() + 2);
-    parts.push(&code_be);
-    parts.extend_from_slice(names);
-    parts.push(params);
-    crypto::hash_parts(alg, &parts)
 }
 
 /// How many times to resubmit a command the TPM answered with a transient

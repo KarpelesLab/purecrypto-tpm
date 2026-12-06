@@ -9,6 +9,7 @@
 
 use alloc::vec::Vec;
 
+use crate::command::Command;
 use crate::commands::{
     CreateLoadedResult, CreatePrimaryResult, CreateResult, LoadResult, ReadPublicResult,
 };
@@ -125,7 +126,7 @@ impl<T: Transport> Tpm<T> {
         item_name: &[u8],
         auth: &mut Auth<'_>,
     ) -> Result<Vec<u8>> {
-        let resp = self.run(cc::UNSEAL, &[item], &[item_name], &[], auth, 0)?;
+        let resp = self.run_command(&Command::unseal(item, item_name), auth, 0)?;
         let mut r = Reader::new(&resp.params);
         Ok(r.tpm2b()?.to_vec())
     }

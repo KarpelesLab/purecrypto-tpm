@@ -44,8 +44,9 @@
 
 use alloc::vec::Vec;
 
+use crate::command::Command;
 use crate::error::{Error, Result};
-use crate::marshal::{Marshal, Reader, marshal_tpm2b};
+use crate::marshal::{Reader, marshal_tpm2b};
 use crate::session::permanent_name;
 use crate::tpm::{Auth, Tpm};
 use crate::transport::Transport;
@@ -82,6 +83,15 @@ impl NvAuthHandle {
             NvAuthHandle::Owner => Handle(rh::OWNER),
             NvAuthHandle::Platform => Handle(rh::PLATFORM),
             NvAuthHandle::Index => index.handle(),
+        }
+    }
+
+    /// The Name of [`handle`](Self::handle): the index's own Name, or the
+    /// hierarchy's permanent Name.
+    pub(crate) fn name(self, index: &NvIndex) -> Vec<u8> {
+        match self {
+            NvAuthHandle::Index => index.name().to_vec(),
+            _ => permanent_name(self.handle(index)),
         }
     }
 }
@@ -285,10 +295,8 @@ impl<T: Transport> Tpm<T> {
         let mut pos = 0usize;
         loop {
             let chunk = &data[pos..data.len().min(pos + max)];
-            let mut p = Vec::with_capacity(chunk.len() + 4);
-            marshal_tpm2b(chunk, &mut p)?; // data
-            ((offset as usize + pos) as u16).marshal(&mut p); // offset
-            self.nv_run(cc::NV_WRITE, auth_handle, index, &p, auth)?;
+            let cmd = Command::nv_write(auth_handle, index, chunk, (offset as usize + pos) as u16)?;
+            self.nv_run(&cmd, auth)?;
             index.set_state(NvAttributes::WRITTEN)?;
             pos += chunk.len();
             if pos >= data.len() {
@@ -320,10 +328,8 @@ impl<T: Transport> Tpm<T> {
         let mut done: u16 = 0;
         loop {
             let want = (size - done).min(max);
-            let mut p = Vec::with_capacity(4);
-            want.marshal(&mut p); // size
-            (offset + done).marshal(&mut p); // offset
-            let resp = self.nv_run(cc::NV_READ, auth_handle, index, &p, auth)?;
+            let cmd = Command::nv_read(auth_handle, index, want, offset + done);
+            let resp = self.nv_run(&cmd, auth)?;
             let mut r = Reader::new(&resp);
             let got = r.tpm2b()?; // data
             if got.len() != want as usize {
@@ -364,7 +370,7 @@ impl<T: Transport> Tpm<T> {
         index: &mut NvIndex,
         auth: &mut Auth<'_>,
     ) -> Result<()> {
-        self.nv_run(cc::NV_INCREMENT, auth_handle, index, &[], auth)?;
+        self.nv_run(&Command::nv_increment(auth_handle, index), auth)?;
         index.set_state(NvAttributes::WRITTEN)
     }
 
@@ -379,9 +385,7 @@ impl<T: Transport> Tpm<T> {
         data: &[u8],
         auth: &mut Auth<'_>,
     ) -> Result<()> {
-        let mut p = Vec::with_capacity(data.len() + 2);
-        marshal_tpm2b(data, &mut p)?; // data
-        self.nv_run(cc::NV_EXTEND, auth_handle, index, &p, auth)?;
+        self.nv_run(&Command::nv_extend(auth_handle, index, data)?, auth)?;
         index.set_state(NvAttributes::WRITTEN)
     }
 
@@ -394,13 +398,7 @@ impl<T: Transport> Tpm<T> {
         bits: u64,
         auth: &mut Auth<'_>,
     ) -> Result<()> {
-        self.nv_run(
-            cc::NV_SET_BITS,
-            auth_handle,
-            index,
-            &bits.to_be_bytes(),
-            auth,
-        )?;
+        self.nv_run(&Command::nv_set_bits(auth_handle, index, bits), auth)?;
         index.set_state(NvAttributes::WRITTEN)
     }
 
@@ -414,7 +412,8 @@ impl<T: Transport> Tpm<T> {
         index: &mut NvIndex,
         auth: &mut Auth<'_>,
     ) -> Result<()> {
-        self.nv_run(cc::NV_WRITE_LOCK, auth_handle, index, &[], auth)?;
+        let cmd = Command::nv(cc::NV_WRITE_LOCK, auth_handle, index, Vec::new());
+        self.nv_run(&cmd, auth)?;
         index.set_state(NvAttributes::WRITELOCKED)
     }
 
@@ -427,7 +426,8 @@ impl<T: Transport> Tpm<T> {
         index: &mut NvIndex,
         auth: &mut Auth<'_>,
     ) -> Result<()> {
-        self.nv_run(cc::NV_READ_LOCK, auth_handle, index, &[], auth)?;
+        let cmd = Command::nv(cc::NV_READ_LOCK, auth_handle, index, Vec::new());
+        self.nv_run(&cmd, auth)?;
         index.set_state(NvAttributes::READLOCKED)
     }
 
@@ -451,29 +451,10 @@ impl<T: Transport> Tpm<T> {
         Ok(())
     }
 
-    /// Runs an NV command whose handle area is `authHandle, nvIndex`, with
-    /// the current Names of both, returning the response parameters.
-    fn nv_run(
-        &mut self,
-        code: u32,
-        auth_handle: NvAuthHandle,
-        index: &NvIndex,
-        params: &[u8],
-        auth: &mut Auth<'_>,
-    ) -> Result<Vec<u8>> {
-        let ah = auth_handle.handle(index);
-        let ah_name = match auth_handle {
-            NvAuthHandle::Index => index.name().to_vec(),
-            _ => permanent_name(ah),
-        };
-        let resp = self.run(
-            code,
-            &[ah, index.handle()],
-            &[&ah_name, index.name()],
-            params,
-            auth,
-            0,
-        )?;
-        Ok(resp.params)
+    /// Runs an NV command built by [`Command::nv`] (handle area
+    /// `authHandle, nvIndex`, with the current Names of both), returning the
+    /// response parameters.
+    fn nv_run(&mut self, cmd: &Command, auth: &mut Auth<'_>) -> Result<Vec<u8>> {
+        Ok(self.run_command(cmd, auth, 0)?.params)
     }
 }
