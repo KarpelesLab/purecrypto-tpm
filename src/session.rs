@@ -95,10 +95,12 @@
 //! sessions (unbound, bound, salted) with PolicyPCR, PolicySecret,
 //! PolicySigned, PolicyAuthValue, PolicyPassword, PolicyCommandCode,
 //! PolicyOR, PolicyNV, PolicyLocality, PolicyCpHash, PolicyNameHash,
-//! PolicyNvWritten, PolicyDuplicationSelect, PolicyAuthorize (trial only:
-//! no `TPM2_VerifySignature` ticket here yet), PolicyGetDigest and
-//! PolicyRestart; up to three sessions per command, including
-//! encryption/audit-only sessions; AES-CFB and XOR parameter encryption in
+//! PolicyNvWritten, PolicyDuplicationSelect, PolicyAuthorize (with a real
+//! `TPM2_VerifySignature` ticket, or a null one in a trial session),
+//! PolicyTicket, PolicyCounterTimer, PolicyTemplate, PolicyAuthorizeNV,
+//! PolicyPhysicalPresence, PolicyGetDigest and PolicyRestart (see
+//! [`crate::commands::policy`]); up to three sessions per command,
+//! including encryption/audit-only sessions; session audit digests; AES-CFB and XOR parameter encryption in
 //! both directions through HMAC or policy sessions; the new-auth response
 //! HMAC of the auth-changing commands. Session nonces come from the OS
 //! CSPRNG under `std`, or from an RNG set with
@@ -128,9 +130,7 @@
 //! session per command may audit, and the TPM only audits through HMAC
 //! sessions.
 //!
-//! Not yet: PolicyTicket, PolicyCounterTimer, PolicyPhysicalPresence on the TPM,
-//! PolicyTemplate and PolicyAuthorizeNV, and `cpHash`-limited policies
-//! beyond passing `cpHashA` through.
+//! Not yet: `cpHash`-limited policies beyond passing `cpHashA` through.
 
 use alloc::string::String;
 #[cfg(any(test, feature = "std"))]

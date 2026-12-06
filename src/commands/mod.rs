@@ -5,10 +5,15 @@
 //! [`session`] (start/flush authorization sessions), [`object`] (the
 //! create / load / unseal object lifecycle, `ReadPublic`, `ObjectChangeAuth`,
 //! `LoadExternal`), [`context`] (context save/load, persistence via
-//! `EvictControl`), [`hierarchy`] (`HierarchyChangeAuth`, `Clear`), [`nv`]
-//! (NV index storage), [`sign`] (signing, verification, hashing, HMAC and
-//! sequences), [`crypto_ops`] (ECDH, RSA and symmetric encryption) and
-//! [`attest`] (quotes and certifications). The methods marshal the parameter
+//! `EvictControl`), [`hierarchy`] (`HierarchyChangeAuth`, `Clear`),
+//! [`dictionary_attack`] (lockout reset and parameters), [`nv`] (NV index
+//! storage), [`policy`] (policy assertions on policy and trial sessions),
+//! [`sign`] (signing, verification, hashing, HMAC and sequences),
+//! [`crypto_ops`] (ECDH, RSA and symmetric encryption), [`attest`] (quotes,
+//! certifications and the audit-digest reports), [`audit`] (command audit
+//! and its host-side tracker), [`credential`] (`MakeCredential` /
+//! `ActivateCredential`) and [`duplication`] (`Duplicate`, `Rewrap`,
+//! `Import`). The methods marshal the parameter
 //! area, call [`Tpm::run`](crate::Tpm), and unmarshal the reply into the
 //! result types defined here (or next to the command, for the newer areas).
 
