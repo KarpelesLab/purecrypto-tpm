@@ -9,6 +9,7 @@
 //! `types::Alg` / `types::Handle` / `types::Public` directly.
 
 pub mod attributes;
+pub mod capability;
 pub mod constants;
 pub mod handles;
 pub mod nv;

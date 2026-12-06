@@ -114,6 +114,22 @@ pub mod cc {
     pub const READ_PUBLIC: u32 = 0x0000_0173;
     /// `TPM2_CreateLoaded`.
     pub const CREATE_LOADED: u32 = 0x0000_0191;
+    // --- misc / PCR / clock / testing commands (capability work) ---
+    /// `TPM2_PCR_Reset`.
+    pub const PCR_RESET: u32 = 0x0000_013D;
+    /// `TPM2_PCR_Event`.
+    pub const PCR_EVENT: u32 = 0x0000_013C;
+    /// `TPM2_GetTestResult`.
+    pub const GET_TEST_RESULT: u32 = 0x0000_017C;
+    /// `TPM2_ReadClock`.
+    pub const READ_CLOCK: u32 = 0x0000_0181;
+    /// `TPM2_ClockSet`.
+    pub const CLOCK_SET: u32 = 0x0000_0128;
+    /// `TPM2_TestParms`.
+    pub const TEST_PARMS: u32 = 0x0000_018A;
+    /// `TPM2_Hash`.
+    pub const HASH: u32 = 0x0000_017D;
+    // --- end misc / PCR / clock / testing commands ---
 }
 
 /// `TPM_CAP` — capability groups for `TPM2_GetCapability`.
@@ -128,6 +144,23 @@ pub mod cap {
     pub const PCRS: u32 = 0x0000_0005;
     /// `TPM_CAP_TPM_PROPERTIES`.
     pub const TPM_PROPERTIES: u32 = 0x0000_0006;
+
+    // --- remaining TPM_CAP values (Part 2, §6.12) ---
+    /// `TPM_CAP_PP_COMMANDS`.
+    pub const PP_COMMANDS: u32 = 0x0000_0003;
+    /// `TPM_CAP_AUDIT_COMMANDS`.
+    pub const AUDIT_COMMANDS: u32 = 0x0000_0004;
+    /// `TPM_CAP_PCR_PROPERTIES`.
+    pub const PCR_PROPERTIES: u32 = 0x0000_0007;
+    /// `TPM_CAP_ECC_CURVES`.
+    pub const ECC_CURVES: u32 = 0x0000_0008;
+    /// `TPM_CAP_AUTH_POLICIES`.
+    pub const AUTH_POLICIES: u32 = 0x0000_0009;
+    /// `TPM_CAP_ACT`.
+    pub const ACT: u32 = 0x0000_000A;
+    /// `TPM_CAP_VENDOR_PROPERTY` (the first vendor-defined capability).
+    pub const VENDOR_PROPERTY: u32 = 0x0000_0100;
+    // --- end remaining TPM_CAP values ---
 }
 
 /// `TPM_PT` — a selection of fixed/variable properties (Part 2, §6.13).
@@ -141,13 +174,138 @@ pub mod pt {
     /// Firmware version, high word (`TPM_PT_FIRMWARE_VERSION_1`).
     pub const FIRMWARE_VERSION_1: u32 = FIXED + 11;
 
-    // --- NV storage ---
-    /// `TPM_PT_NV_INDEX_MAX` — the largest `dataSize` an NV index may have.
+    // --- remaining TPM_PT values (Part 2, §6.13) ---
+    /// Base for the "variable" property group (`PT_VAR`).
+    pub const VAR: u32 = 0x0000_0200;
+    /// `TPM_PT_FAMILY_INDICATOR` — spec family, e.g. `"2.0"` as ASCII.
+    pub const FAMILY_INDICATOR: u32 = FIXED;
+    /// `TPM_PT_LEVEL` — spec level.
+    pub const LEVEL: u32 = FIXED + 1;
+    /// `TPM_PT_REVISION` — spec revision × 100.
+    pub const REVISION: u32 = FIXED + 2;
+    /// `TPM_PT_DAY_OF_YEAR` — spec publication day.
+    pub const DAY_OF_YEAR: u32 = FIXED + 3;
+    /// `TPM_PT_YEAR` — spec publication year.
+    pub const YEAR: u32 = FIXED + 4;
+    /// `TPM_PT_VENDOR_STRING_2`.
+    pub const VENDOR_STRING_2: u32 = FIXED + 7;
+    /// `TPM_PT_VENDOR_STRING_3`.
+    pub const VENDOR_STRING_3: u32 = FIXED + 8;
+    /// `TPM_PT_VENDOR_STRING_4`.
+    pub const VENDOR_STRING_4: u32 = FIXED + 9;
+    /// `TPM_PT_VENDOR_TPM_TYPE`.
+    pub const VENDOR_TPM_TYPE: u32 = FIXED + 10;
+    /// Firmware version, low word (`TPM_PT_FIRMWARE_VERSION_2`).
+    pub const FIRMWARE_VERSION_2: u32 = FIXED + 12;
+    /// `TPM_PT_INPUT_BUFFER` — max `TPM2B_MAX_BUFFER` size accepted.
+    pub const INPUT_BUFFER: u32 = FIXED + 13;
+    /// `TPM_PT_HR_TRANSIENT_MIN`.
+    pub const HR_TRANSIENT_MIN: u32 = FIXED + 14;
+    /// `TPM_PT_HR_PERSISTENT_MIN`.
+    pub const HR_PERSISTENT_MIN: u32 = FIXED + 15;
+    /// `TPM_PT_HR_LOADED_MIN`.
+    pub const HR_LOADED_MIN: u32 = FIXED + 16;
+    /// `TPM_PT_ACTIVE_SESSIONS_MAX`.
+    pub const ACTIVE_SESSIONS_MAX: u32 = FIXED + 17;
+    /// `TPM_PT_PCR_COUNT` — number of PCRs implemented.
+    pub const PCR_COUNT: u32 = FIXED + 18;
+    /// `TPM_PT_PCR_SELECT_MIN` — minimum `sizeofSelect` in a PCR selection.
+    pub const PCR_SELECT_MIN: u32 = FIXED + 19;
+    /// `TPM_PT_CONTEXT_GAP_MAX`.
+    pub const CONTEXT_GAP_MAX: u32 = FIXED + 20;
+    /// `TPM_PT_NV_COUNTERS_MAX`.
+    pub const NV_COUNTERS_MAX: u32 = FIXED + 22;
+    /// `TPM_PT_NV_INDEX_MAX` — max NV index data size.
     pub const NV_INDEX_MAX: u32 = FIXED + 23;
-    /// `TPM_PT_NV_BUFFER_MAX` — the largest `TPM2B_MAX_NV_BUFFER` the TPM
-    /// accepts or returns, i.e. the most data one `TPM2_NV_Read` /
-    /// `TPM2_NV_Write` moves.
+    /// `TPM_PT_MEMORY` (a `TPMA_MEMORY`).
+    pub const MEMORY: u32 = FIXED + 24;
+    /// `TPM_PT_CLOCK_UPDATE`.
+    pub const CLOCK_UPDATE: u32 = FIXED + 25;
+    /// `TPM_PT_CONTEXT_HASH`.
+    pub const CONTEXT_HASH: u32 = FIXED + 26;
+    /// `TPM_PT_CONTEXT_SYM`.
+    pub const CONTEXT_SYM: u32 = FIXED + 27;
+    /// `TPM_PT_CONTEXT_SYM_SIZE`.
+    pub const CONTEXT_SYM_SIZE: u32 = FIXED + 28;
+    /// `TPM_PT_ORDERLY_COUNT`.
+    pub const ORDERLY_COUNT: u32 = FIXED + 29;
+    /// `TPM_PT_MAX_COMMAND_SIZE`.
+    pub const MAX_COMMAND_SIZE: u32 = FIXED + 30;
+    /// `TPM_PT_MAX_RESPONSE_SIZE`.
+    pub const MAX_RESPONSE_SIZE: u32 = FIXED + 31;
+    /// `TPM_PT_MAX_DIGEST` — largest digest the TPM produces.
+    pub const MAX_DIGEST: u32 = FIXED + 32;
+    /// `TPM_PT_MAX_OBJECT_CONTEXT`.
+    pub const MAX_OBJECT_CONTEXT: u32 = FIXED + 33;
+    /// `TPM_PT_MAX_SESSION_CONTEXT`.
+    pub const MAX_SESSION_CONTEXT: u32 = FIXED + 34;
+    /// `TPM_PT_PS_FAMILY_INDICATOR`.
+    pub const PS_FAMILY_INDICATOR: u32 = FIXED + 35;
+    /// `TPM_PT_PS_LEVEL`.
+    pub const PS_LEVEL: u32 = FIXED + 36;
+    /// `TPM_PT_PS_REVISION`.
+    pub const PS_REVISION: u32 = FIXED + 37;
+    /// `TPM_PT_PS_DAY_OF_YEAR`.
+    pub const PS_DAY_OF_YEAR: u32 = FIXED + 38;
+    /// `TPM_PT_PS_YEAR`.
+    pub const PS_YEAR: u32 = FIXED + 39;
+    /// `TPM_PT_SPLIT_MAX`.
+    pub const SPLIT_MAX: u32 = FIXED + 40;
+    /// `TPM_PT_TOTAL_COMMANDS`.
+    pub const TOTAL_COMMANDS: u32 = FIXED + 41;
+    /// `TPM_PT_LIBRARY_COMMANDS`.
+    pub const LIBRARY_COMMANDS: u32 = FIXED + 42;
+    /// `TPM_PT_VENDOR_COMMANDS`.
+    pub const VENDOR_COMMANDS: u32 = FIXED + 43;
+    /// `TPM_PT_NV_BUFFER_MAX`.
     pub const NV_BUFFER_MAX: u32 = FIXED + 44;
+    /// `TPM_PT_MODES` (a `TPMA_MODES`).
+    pub const MODES: u32 = FIXED + 45;
+    /// `TPM_PT_MAX_CAP_BUFFER`.
+    pub const MAX_CAP_BUFFER: u32 = FIXED + 46;
+    /// `TPM_PT_PERMANENT` (a `TPMA_PERMANENT`).
+    pub const PERMANENT: u32 = VAR;
+    /// `TPM_PT_STARTUP_CLEAR` (a `TPMA_STARTUP_CLEAR`).
+    pub const STARTUP_CLEAR: u32 = VAR + 1;
+    /// `TPM_PT_HR_NV_INDEX` — NV indices currently defined.
+    pub const HR_NV_INDEX: u32 = VAR + 2;
+    /// `TPM_PT_HR_LOADED` — sessions currently loaded.
+    pub const HR_LOADED: u32 = VAR + 3;
+    /// `TPM_PT_HR_LOADED_AVAIL`.
+    pub const HR_LOADED_AVAIL: u32 = VAR + 4;
+    /// `TPM_PT_HR_ACTIVE`.
+    pub const HR_ACTIVE: u32 = VAR + 5;
+    /// `TPM_PT_HR_ACTIVE_AVAIL`.
+    pub const HR_ACTIVE_AVAIL: u32 = VAR + 6;
+    /// `TPM_PT_HR_TRANSIENT_AVAIL`.
+    pub const HR_TRANSIENT_AVAIL: u32 = VAR + 7;
+    /// `TPM_PT_HR_PERSISTENT` — persistent objects currently defined.
+    pub const HR_PERSISTENT: u32 = VAR + 8;
+    /// `TPM_PT_HR_PERSISTENT_AVAIL`.
+    pub const HR_PERSISTENT_AVAIL: u32 = VAR + 9;
+    /// `TPM_PT_NV_COUNTERS`.
+    pub const NV_COUNTERS: u32 = VAR + 10;
+    /// `TPM_PT_NV_COUNTERS_AVAIL`.
+    pub const NV_COUNTERS_AVAIL: u32 = VAR + 11;
+    /// `TPM_PT_ALGORITHM_SET`.
+    pub const ALGORITHM_SET: u32 = VAR + 12;
+    /// `TPM_PT_LOADED_CURVES`.
+    pub const LOADED_CURVES: u32 = VAR + 13;
+    /// `TPM_PT_LOCKOUT_COUNTER`.
+    pub const LOCKOUT_COUNTER: u32 = VAR + 14;
+    /// `TPM_PT_MAX_AUTH_FAIL`.
+    pub const MAX_AUTH_FAIL: u32 = VAR + 15;
+    /// `TPM_PT_LOCKOUT_INTERVAL`.
+    pub const LOCKOUT_INTERVAL: u32 = VAR + 16;
+    /// `TPM_PT_LOCKOUT_RECOVERY`.
+    pub const LOCKOUT_RECOVERY: u32 = VAR + 17;
+    /// `TPM_PT_NV_WRITE_RECOVERY`.
+    pub const NV_WRITE_RECOVERY: u32 = VAR + 18;
+    /// `TPM_PT_AUDIT_COUNTER_0`.
+    pub const AUDIT_COUNTER_0: u32 = VAR + 19;
+    /// `TPM_PT_AUDIT_COUNTER_1`.
+    pub const AUDIT_COUNTER_1: u32 = VAR + 20;
+    // --- end remaining TPM_PT values ---
 }
 
 /// Reserved handles (`TPM_RH_*`) and the password-authorization pseudo-session.
@@ -270,3 +428,69 @@ impl Alg {
     pub const CBC: Alg = Alg(0x0042);
     pub const ECB: Alg = Alg(0x0044);
 }
+// ============================================================================
+// Capability-related constants: handle ranges and PCR properties.
+// ============================================================================
+
+/// `TPM_HT` handle ranges (Part 2, §7.2), expressed as the *first handle* of
+/// each range — the `property` to pass to `TPM2_GetCapability(TPM_CAP_HANDLES)`
+/// (see [`Tpm::list_handles`](crate::Tpm::list_handles)).
+pub mod ht {
+    /// `TPM_HT_PCR` — PCRs.
+    pub const PCR: u32 = 0x0000_0000;
+    /// `TPM_HT_NV_INDEX` — NV indices.
+    pub const NV_INDEX: u32 = 0x0100_0000;
+    /// `TPM_HT_HMAC_SESSION` / `TPM_HT_LOADED_SESSION` — loaded sessions.
+    pub const LOADED_SESSION: u32 = 0x0200_0000;
+    /// `TPM_HT_POLICY_SESSION` / `TPM_HT_SAVED_SESSION` — saved
+    /// (context-swapped) sessions.
+    pub const SAVED_SESSION: u32 = 0x0300_0000;
+    /// `TPM_HT_PERMANENT` — permanent handles (`TPM_RH_*`).
+    pub const PERMANENT: u32 = 0x4000_0000;
+    /// `TPM_HT_TRANSIENT` — loaded transient objects.
+    pub const TRANSIENT: u32 = 0x8000_0000;
+    /// `TPM_HT_PERSISTENT` — persistent (`EvictControl`-ed) objects.
+    pub const PERSISTENT: u32 = 0x8100_0000;
+    /// `TPM_HT_AC` — attached components.
+    pub const AC: u32 = 0x9000_0000;
+}
+
+/// `TPM_PT_PCR` — PCR property tags reported by
+/// `TPM2_GetCapability(TPM_CAP_PCR_PROPERTIES)` (Part 2, §6.14).
+pub mod pt_pcr {
+    /// `TPM_PT_PCR_SAVE` — PCRs saved across `Shutdown(STATE)`.
+    pub const SAVE: u32 = 0x0000_0000;
+    /// `TPM_PT_PCR_EXTEND_L0` — extendable from locality 0.
+    pub const EXTEND_L0: u32 = 0x0000_0001;
+    /// `TPM_PT_PCR_RESET_L0` — resettable from locality 0.
+    pub const RESET_L0: u32 = 0x0000_0002;
+    /// `TPM_PT_PCR_EXTEND_L1`.
+    pub const EXTEND_L1: u32 = 0x0000_0003;
+    /// `TPM_PT_PCR_RESET_L1`.
+    pub const RESET_L1: u32 = 0x0000_0004;
+    /// `TPM_PT_PCR_EXTEND_L2`.
+    pub const EXTEND_L2: u32 = 0x0000_0005;
+    /// `TPM_PT_PCR_RESET_L2`.
+    pub const RESET_L2: u32 = 0x0000_0006;
+    /// `TPM_PT_PCR_EXTEND_L3`.
+    pub const EXTEND_L3: u32 = 0x0000_0007;
+    /// `TPM_PT_PCR_RESET_L3`.
+    pub const RESET_L3: u32 = 0x0000_0008;
+    /// `TPM_PT_PCR_EXTEND_L4`.
+    pub const EXTEND_L4: u32 = 0x0000_0009;
+    /// `TPM_PT_PCR_RESET_L4`.
+    pub const RESET_L4: u32 = 0x0000_000A;
+    /// `TPM_PT_PCR_NO_INCREMENT` — PCRs whose change doesn't bump the
+    /// update counter.
+    pub const NO_INCREMENT: u32 = 0x0000_0011;
+    /// `TPM_PT_PCR_DRTM_RESET` — PCRs reset by a D-RTM event.
+    pub const DRTM_RESET: u32 = 0x0000_0012;
+    /// `TPM_PT_PCR_POLICY` — PCRs in a policy group.
+    pub const POLICY: u32 = 0x0000_0013;
+    /// `TPM_PT_PCR_AUTH` — PCRs in an authorization-value group.
+    pub const AUTH: u32 = 0x0000_0014;
+}
+
+// ============================================================================
+// End capability-related constants.
+// ============================================================================
