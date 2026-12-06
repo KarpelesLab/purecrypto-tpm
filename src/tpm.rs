@@ -6,7 +6,10 @@
 //! [`Tpm::run`] here is what those methods build on: it lays out the
 //! tag/size/code header, the handle area, an optional authorization area, and
 //! the parameter area, then unframes the response — verifying every session
-//! HMAC and applying session parameter encryption in both directions.
+//! HMAC and applying session parameter encryption in both directions. It
+//! also keeps the host-side audit digests: the session audit digest of a
+//! session with [`SessionAttributes::AUDIT`] (see [`Session::audit_digest`])
+//! and, if a [`CommandAuditTracker`] is installed, the command-audit digest.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -16,6 +19,7 @@ use alloc::vec::Vec;
 use purecrypto::rng::{CryptoRng, CryptoRngCore, RngCore};
 use purecrypto::zeroize::Zeroizing;
 
+use crate::commands::audit::{CommandAuditTracker, audit_names};
 use crate::error::{Error, Result, TpmRc};
 use crate::marshal::{Marshal, Reader, Unmarshal};
 use crate::session::{AuthCommand, AuthResponse, Session};
@@ -183,6 +187,17 @@ struct SessionPlan {
     decrypt: Option<usize>,
     /// Index of the session with `encrypt` set, if any.
     encrypt: Option<usize>,
+    /// Index of the session with `audit` set, if any.
+    audit: Option<usize>,
+}
+
+/// The `cpHash`es the audit digests need, computed when the command is built.
+struct AuditPlan {
+    /// The audit session's `cpHash` (in its hash algorithm), if one audits.
+    session: Option<Vec<u8>>,
+    /// For a command on the installed tracker's audit list: its `cpHash` in
+    /// the audit algorithm, or `None` if a handle's Name is unknown.
+    command: Option<Option<Vec<u8>>>,
 }
 
 /// A parsed, success-checked response: the response handles and the raw
@@ -202,6 +217,9 @@ pub struct Tpm<T: Transport> {
     /// Caller-supplied CSPRNG for `nonceCaller`s (and the session-start
     /// helpers that take no RNG); `None` means the OS CSPRNG under `std`.
     rng: Option<BoxedRng>,
+    /// Host-side mirror of the TPM's command-audit digest, if installed
+    /// (see [`Tpm::track_command_audit`]).
+    pub(crate) command_audit: Option<CommandAuditTracker>,
 }
 
 impl<T: Transport> Tpm<T> {
@@ -210,6 +228,7 @@ impl<T: Transport> Tpm<T> {
         Tpm {
             transport,
             rng: None,
+            command_audit: None,
         }
     }
 
@@ -272,6 +291,11 @@ impl<T: Transport> Tpm<T> {
     /// With an `encrypt` session, the first response parameter is decrypted
     /// after every response HMAC has been verified, so `params` in the result
     /// is always plaintext.
+    ///
+    /// After a successful command the audit session (if any) and the
+    /// installed [`CommandAuditTracker`] (if the command is on its list) are
+    /// extended with the command's `cpHash` / `rpHash`, as the TPM extends
+    /// its own digests.
     pub(crate) fn run(
         &mut self,
         code: u32,
@@ -300,6 +324,26 @@ impl<T: Transport> Tpm<T> {
                 session.crypt_param(key, &mut params[start..end], true)?;
             }
         }
+
+        // The audit digests cover the parameters as transmitted.
+        let audit = AuditPlan {
+            session: match plan.audit.map(|a| &slots[a]) {
+                Some(Slot::Hmac { session, .. }) => {
+                    Some(cp_hash(session.hash_alg, code, names, &params)?)
+                }
+                _ => None,
+            },
+            command: match &self.command_audit {
+                Some(t) if t.is_audited(code) => Some(match audit_names(handles, names) {
+                    Some(n) => {
+                        let n: Vec<&[u8]> = n.iter().map(Vec::as_slice).collect();
+                        Some(cp_hash(t.alg(), code, &n, &params)?)
+                    }
+                    None => None,
+                }),
+                _ => None,
+            },
+        };
 
         if !slots.is_empty() {
             // nonceTPM of a decrypt/encrypt session other than the first goes
@@ -376,7 +420,17 @@ impl<T: Transport> Tpm<T> {
         let mut attempt = 0u32;
         loop {
             let resp = self.transport.transmit(&frame)?;
-            match parse_response(code, &resp, &mut slots, &plan, resp_handles) {
+            let parsed = parse_response(
+                code,
+                &resp,
+                &mut slots,
+                &plan,
+                &audit,
+                self.command_audit.as_mut(),
+                handles,
+                resp_handles,
+            );
+            match parsed {
                 Err(Error::Tpm(rc)) if is_transient(rc) && attempt < MAX_TRANSIENT_RETRIES => {
                     attempt += 1;
                     backoff(attempt);
@@ -425,6 +479,7 @@ fn plan_sessions(
 
     let mut decrypt = None;
     let mut encrypt = None;
+    let mut audit = None;
     let mut attrs = Vec::with_capacity(slots.len());
     for (i, slot) in slots.iter().enumerate() {
         if let Slot::Hmac { session, .. } = slot
@@ -442,6 +497,18 @@ fn plan_sessions(
         }
         if a.contains(SessionAttributes::ENCRYPT) && encrypt.replace(i).is_some() {
             return Err(Error::Usage("only one session may set `encrypt`"));
+        }
+        // Part 2, §8.4 (TPMA_SESSION): `auditExclusive` and `auditReset`
+        // are only meaningful with `audit`; one session per command audits.
+        if a.0 & (SessionAttributes::AUDIT_EXCLUSIVE | SessionAttributes::AUDIT_RESET) != 0
+            && !a.contains(SessionAttributes::AUDIT)
+        {
+            return Err(Error::Usage(
+                "`auditExclusive` / `auditReset` need the `audit` attribute",
+            ));
+        }
+        if a.contains(SessionAttributes::AUDIT) && audit.replace(i).is_some() {
+            return Err(Error::Usage("only one session may set `audit`"));
         }
     }
 
@@ -487,6 +554,7 @@ fn plan_sessions(
         attrs,
         decrypt,
         encrypt,
+        audit,
     })
 }
 
@@ -522,11 +590,15 @@ fn first_tpm2b(params: &[u8]) -> Option<(usize, usize)> {
     (params.len() >= 2 + len).then_some((2, 2 + len))
 }
 
+#[allow(clippy::too_many_arguments)] // internal; one call site
 fn parse_response(
     code: u32,
     resp: &[u8],
     slots: &mut [Slot<'_>],
     plan: &SessionPlan,
+    audit: &AuditPlan,
+    command_audit: Option<&mut CommandAuditTracker>,
+    handles: &[Handle],
     resp_handles: usize,
 ) -> Result<RawResponse> {
     let mut r = Reader::new(resp);
@@ -554,9 +626,11 @@ fn parse_response(
         )));
     }
     if !has_sessions {
+        let params = r.take(r.remaining())?.to_vec();
+        observe_command_audit(command_audit, code, handles, audit, &params)?;
         return Ok(RawResponse {
             handles: rhandles,
-            params: r.take(r.remaining())?.to_vec(),
+            params,
         });
     }
 
@@ -591,6 +665,24 @@ fn parse_response(
         }
     }
 
+    // Audit, over the parameters as received (still encrypted), like the
+    // HMACs: the TPM encrypts the response before it audits
+    // (ms-tpm-20-ref `BuildResponseSession`).
+    if let (Some(a), Some(cp)) = (plan.audit, &audit.session)
+        && let Slot::Hmac { session, .. } = &mut slots[a]
+    {
+        let rp = rp_hash(session.hash_alg, rc, code, &pbytes)?;
+        session.record_audit(
+            plan.attrs[a].contains(SessionAttributes::AUDIT_RESET),
+            cp,
+            &rp,
+            entries[a]
+                .attributes
+                .contains(SessionAttributes::AUDIT_EXCLUSIVE),
+        )?;
+    }
+    observe_command_audit(command_audit, code, handles, audit, &pbytes)?;
+
     if let Some(e) = plan.encrypt {
         let (start, end) = first_tpm2b(&pbytes).ok_or_else(|| {
             Error::Protocol(String::from(
@@ -607,6 +699,21 @@ fn parse_response(
         handles: rhandles,
         params: pbytes,
     })
+}
+
+/// Feeds one successful command to the command-audit tracker, if installed.
+fn observe_command_audit(
+    tracker: Option<&mut CommandAuditTracker>,
+    code: u32,
+    handles: &[Handle],
+    audit: &AuditPlan,
+    resp_params: &[u8],
+) -> Result<()> {
+    let Some(t) = tracker else {
+        return Ok(());
+    };
+    let cp = audit.command.as_ref().and_then(|c| c.as_deref());
+    t.observe(code, handles, cp, |alg| rp_hash(alg, 0, code, resp_params))
 }
 
 /// `cpHash = H(commandCode || Name(handle)... || parameters)`.

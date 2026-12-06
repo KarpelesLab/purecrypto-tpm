@@ -104,11 +104,35 @@
 //! CSPRNG under `std`, or from an RNG set with
 //! [`Tpm::set_rng`](crate::Tpm::set_rng) (required without `std`).
 //!
-//! Not yet: audit sessions' audit digests (`TPM2_GetSessionAuditDigest`),
-//! PolicyTicket, PolicyCounterTimer, PolicyPhysicalPresence on the TPM,
+//! # Audit sessions (Part 1, §32.3; Part 3, §18.5)
+//!
+//! A session with [`SessionAttributes::AUDIT`] set — authorizing a handle or
+//! present only for audit ([`AuthEntry::Extra`](crate::AuthEntry::Extra)) —
+//! has the TPM extend a running digest after each successful command:
+//!
+//! ```text
+//! auditDigest_new = H_authHash(auditDigest_old || cpHash || rpHash)
+//! ```
+//!
+//! starting from a zero digest the first time the session audits a command,
+//! or when the command carries [`SessionAttributes::AUDIT_RESET`]. `cpHash`
+//! and `rpHash` are the ones the session's HMACs cover (over the encrypted
+//! parameters, when parameter encryption is in use). [`Tpm`](crate::Tpm)
+//! tracks the same digest host-side ([`Session::audit_digest`]), along with
+//! the TPM's report of whether the session is still the *exclusive* audit
+//! session ([`Session::audit_exclusive`]: no command ran outside it since it
+//! last audited one). [`Session::check_audit_attestation`] compares both with a
+//! (signature-checked) `TPM2_GetSessionAuditDigest` attestation.
+//! [`SessionAttributes::AUDIT_EXCLUSIVE`] asks the TPM to fail the command
+//! with `TPM_RC_EXCLUSIVE` unless the session is still exclusive. At most one
+//! session per command may audit, and the TPM only audits through HMAC
+//! sessions.
+//!
+//! Not yet: PolicyTicket, PolicyCounterTimer, PolicyPhysicalPresence on the TPM,
 //! PolicyTemplate and PolicyAuthorizeNV, and `cpHash`-limited policies
 //! beyond passing `cpHashA` through.
 
+use alloc::string::String;
 #[cfg(any(test, feature = "std"))]
 use alloc::vec;
 use alloc::vec::Vec;
@@ -120,6 +144,7 @@ use purecrypto::zeroize::{Zeroize, Zeroizing};
 use crate::crypto;
 use crate::error::{Error, Result};
 use crate::marshal::{Marshal, marshal_tpm2b};
+use crate::types::attest::{Attest, Attested};
 use crate::types::attributes::{ObjectAttributes, SessionAttributes};
 use crate::types::constants::Alg;
 use crate::types::handles::Handle;
@@ -556,6 +581,11 @@ pub struct Session {
     /// For a policy session: whether the policy so far has asked for the
     /// authValue (HMAC-keyed) or a password (cleartext).
     policy_auth: PolicyAuth,
+    /// The host-tracked session audit digest; empty until the session first
+    /// audits a command.
+    audit_digest: Vec<u8>,
+    /// The `auditExclusive` attribute of the last audited command's response.
+    audit_exclusive: bool,
 }
 
 impl Drop for Session {
@@ -576,6 +606,8 @@ impl core::fmt::Debug for Session {
             .field("cipher", &self.cipher)
             .field("bound", &!self.bound_entity.is_empty())
             .field("active", &self.active)
+            .field("audit_digest", &self.audit_digest)
+            .field("audit_exclusive", &self.audit_exclusive)
             .finish_non_exhaustive()
     }
 }
@@ -682,6 +714,8 @@ impl Session {
             active: true,
             session_type: SessionType::Hmac,
             policy_auth: PolicyAuth::None,
+            audit_digest: Vec::new(),
+            audit_exclusive: false,
         })
     }
 
@@ -1015,6 +1049,79 @@ impl Session {
                 crypto::xor_obfuscate(hash, session_value, newer, older, data)
             }
         }
+    }
+
+    /// The session audit digest as tracked on this side, or `None` if the
+    /// session has not audited a command yet (Part 1, §32.3).
+    ///
+    /// Each successful command sent with [`SessionAttributes::AUDIT`] extends
+    /// it as `H(digest || cpHash || rpHash)` with the session's hash
+    /// algorithm, after resetting it to zeros on first use or when the command
+    /// also had [`SessionAttributes::AUDIT_RESET`] — exactly as the TPM does
+    /// (ms-tpm-20-ref `SessionProcess.c`, `UpdateAuditSessionStatus` and
+    /// `Audit`). Commands sent outside [`Tpm`](crate::Tpm) (or failed ones,
+    /// which the TPM does not audit) leave it unchanged.
+    pub fn audit_digest(&self) -> Option<&[u8]> {
+        (!self.audit_digest.is_empty()).then_some(self.audit_digest.as_slice())
+    }
+
+    /// Whether the TPM reported this session as the exclusive audit session
+    /// (the `auditExclusive` attribute of the last audited command's
+    /// response): no command has run outside it since it started auditing.
+    /// `false` if the session has not audited anything.
+    pub fn audit_exclusive(&self) -> bool {
+        self.audit_exclusive
+    }
+
+    /// Extends the host-side audit digest with one audited command
+    /// (`reset`: the command carried `auditReset`; `exclusive`: the
+    /// response's `auditExclusive` attribute).
+    pub(crate) fn record_audit(
+        &mut self,
+        reset: bool,
+        cp_hash: &[u8],
+        rp_hash: &[u8],
+        exclusive: bool,
+    ) -> Result<()> {
+        let n = crypto::digest_size(self.hash_alg)?;
+        if reset || self.audit_digest.len() != n {
+            self.audit_digest.clear();
+            self.audit_digest.resize(n, 0);
+        }
+        self.audit_digest =
+            crypto::hash_parts(self.hash_alg, &[&self.audit_digest, cp_hash, rp_hash])?;
+        self.audit_exclusive = exclusive;
+        Ok(())
+    }
+
+    /// Checks a `TPM2_GetSessionAuditDigest` attestation (Part 3, §18.5)
+    /// against this session's host-tracked audit state: it must be a
+    /// `TPM_ST_ATTEST_SESSION_AUDIT` whose `sessionDigest` equals
+    /// [`audit_digest`](Self::audit_digest) (compared in constant time) and
+    /// whose `exclusiveSession` equals
+    /// [`audit_exclusive`](Self::audit_exclusive).
+    ///
+    /// This does **not** check the signature or nonce: verify those first,
+    /// e.g. with [`crate::verify::verify_attestation`], and pass the parsed
+    /// result here. Returns [`Error::Protocol`] on any mismatch.
+    pub fn check_audit_attestation(&self, attest: &Attest) -> Result<()> {
+        let Attested::SessionAudit(info) = &attest.attested else {
+            return Err(Error::Protocol(String::from(
+                "not a session-audit attestation",
+            )));
+        };
+        let got = info.session_digest.as_slice();
+        if got.len() != self.audit_digest.len() || !bool::from(got.ct_eq(&self.audit_digest)) {
+            return Err(Error::Protocol(String::from(
+                "session audit digest differs from the host-tracked value",
+            )));
+        }
+        if info.exclusive_session != self.audit_exclusive {
+            return Err(Error::Protocol(String::from(
+                "session audit exclusivity differs from the host-tracked value",
+            )));
+        }
+        Ok(())
     }
 
     /// A fresh `nonceCaller` of the session-hash's digest length, drawn from

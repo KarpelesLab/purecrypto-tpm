@@ -18,6 +18,7 @@ use crate::types::signature::Ticket;
 use crate::types::structures::{Buffer, Public};
 
 pub mod attest;
+pub mod audit;
 pub mod context;
 pub mod credential;
 pub mod crypto_ops;
