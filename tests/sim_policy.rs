@@ -2,12 +2,18 @@
 //! digests against the host calculator, PCR-sealed data, the TCG EK policy
 //! (PolicySecret on the endorsement hierarchy), PolicyOR, PolicyAuthValue /
 //! PolicyPassword with PolicyCommandCode, parameter encryption through a
-//! policy session, and the policy-only NV commands `NV_ChangeAuth` and
-//! `NV_UndefineSpaceSpecial`.
+//! policy session, the policy-only NV commands `NV_ChangeAuth` and
+//! `NV_UndefineSpaceSpecial`, PolicyAuthorize with `TPM2_VerifySignature`
+//! tickets (host and TPM signing keys), PolicyAuthorizeNV, PolicyTicket
+//! (from PolicySigned and PolicySecret), PolicyTemplate, PolicyCounterTimer,
+//! and the dictionary-attack commands.
 //!
 //! Skipped unless `PURECRYPTO_TPM_SIM` names the simulator socket; see
 //! `tests/common/mod.rs`. Every test flushes what it loads, and PCR 16 is
-//! reset before and after the tests that use it.
+//! reset before and after the tests that use it. Negative tests only make
+//! wrong-auth attempts on `noDA` entities, and every test starts with a
+//! `TPM2_DictionaryAttackLockReset` so a lockout left by other test binaries
+//! does not fail it.
 
 #![cfg(feature = "simulator")]
 
@@ -16,17 +22,22 @@ mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use common::connect;
+use std::sync::MutexGuard;
+
+use purecrypto_tpm::commands::dictionary_attack::DaParameters;
 use purecrypto_tpm::commands::policy::PolicyAuthArgs;
-use purecrypto_tpm::policy::{NvOp, PolicyBuilder, policy_signed_ahash};
+use purecrypto_tpm::policy::{
+    NvOp, PolicyBuilder, authorize_ahash, authorize_nv_contents, policy_signed_ahash, template_hash,
+};
 use purecrypto_tpm::session::{
     SaltKey, Session, SessionCipher, SessionOptions, SessionType, permanent_name,
 };
 use purecrypto_tpm::transport::{SimulatorTransport, Transport};
 use purecrypto_tpm::types::attributes::{ObjectAttributes, SessionAttributes};
-use purecrypto_tpm::types::constants::{Alg, cc, rh};
+use purecrypto_tpm::types::constants::{Alg, cc, pt, rh, st};
 use purecrypto_tpm::types::handles::Handle;
 use purecrypto_tpm::types::nv::{NvAttributes, NvIndex, NvPublic, NvType};
+use purecrypto_tpm::types::signature::{SigScheme, Signature, Ticket};
 use purecrypto_tpm::types::structures::{
     Buffer, EK_POLICY_A_SHA256, PcrSelection, PcrSelectionList, Public, PublicId, SensitiveCreate,
 };
@@ -48,23 +59,21 @@ fn rc_base(e: &Error) -> u32 {
     }
 }
 
-/// `TPM2_PCR_Reset(pcr)` with an empty password, sent as a raw frame
-/// (`TPM_CC_PCR_Reset` = 0x13D; PCR 16 is resettable from locality 0).
+/// [`common::connect`], then `TPM2_DictionaryAttackLockReset` (empty
+/// lockout auth) so a lockout left behind by other test binaries' negative
+/// tests does not fail these. The reset's own result is ignored: the
+/// dedicated test below checks the command.
+fn connect() -> Option<(Tpm<SimulatorTransport>, MutexGuard<'static, ()>)> {
+    let (mut tpm, guard) = common::connect()?;
+    let _ = tpm.dictionary_attack_lock_reset(&mut Auth::Password(b""));
+    Some((tpm, guard))
+}
+
+/// `TPM2_PCR_Reset(pcr)` with an empty password (PCR 16 is resettable from
+/// locality 0).
 fn pcr_reset<T: Transport>(tpm: &mut Tpm<T>, pcr: u32) {
-    let mut f = Vec::new();
-    f.extend_from_slice(&0x8002u16.to_be_bytes());
-    f.extend_from_slice(&27u32.to_be_bytes());
-    f.extend_from_slice(&0x0000_013Du32.to_be_bytes());
-    f.extend_from_slice(&pcr.to_be_bytes());
-    f.extend_from_slice(&9u32.to_be_bytes()); // authorizationSize
-    f.extend_from_slice(&rh::PW.to_be_bytes());
-    f.extend_from_slice(&0u16.to_be_bytes()); // nonce
-    f.push(0x01); // continueSession
-    f.extend_from_slice(&0u16.to_be_bytes()); // hmac
-    assert_eq!(f.len(), 27);
-    let resp = tpm.transport_mut().transmit(&f).expect("PCR_Reset");
-    let rc = u32::from_be_bytes(resp[6..10].try_into().unwrap());
-    assert_eq!(rc, 0, "PCR_Reset rc {rc:#x}");
+    tpm.pcr_reset(pcr, &mut Auth::Password(b""))
+        .expect("PCR_Reset");
 }
 
 fn pcr16() -> PcrSelectionList {
@@ -140,7 +149,14 @@ struct ExtKey {
 }
 
 impl ExtKey {
+    /// Loads the key in `TPM_RH_NULL`.
     fn load<T: Transport>(tpm: &mut Tpm<T>) -> Self {
+        Self::load_in(tpm, rh::NULL)
+    }
+
+    /// Loads the key in `hierarchy`. Only a key outside `TPM_RH_NULL` gets
+    /// real (non-null) `TPMT_TK_VERIFIED` tickets from VerifySignature.
+    fn load_in<T: Transport>(tpm: &mut Tpm<T>, hierarchy: u32) -> Self {
         use purecrypto::hash::Sha256;
         use purecrypto::rng::HmacDrbg;
         let mut rng = HmacDrbg::<Sha256>::new(b"policy-signed-test-key", b"nonce", &[]);
@@ -154,7 +170,7 @@ impl ExtKey {
             y: Buffer::from(&sec1[33..65]),
         };
         let r = tpm
-            .load_external(&public, Handle(rh::NULL))
+            .load_external(&public, Handle(hierarchy))
             .expect("load_external");
         assert_eq!(r.name, public.name().unwrap());
         ExtKey {
@@ -164,17 +180,14 @@ impl ExtKey {
         }
     }
 
-    fn sign(&self, digest: &[u8]) -> Vec<u8> {
+    fn sign(&self, digest: &[u8]) -> Signature {
         use purecrypto::hash::Sha256;
         let sig = self.sk.sign_prehash::<Sha256>(digest).expect("sign");
-        let mut out = Vec::new();
-        out.extend_from_slice(&Alg::ECDSA.raw().to_be_bytes()); // sigAlg
-        out.extend_from_slice(&Alg::SHA256.raw().to_be_bytes()); // hash
-        for part in [sig.r_bytes(), sig.s_bytes()] {
-            out.extend_from_slice(&(part.len() as u16).to_be_bytes());
-            out.extend_from_slice(&part);
+        Signature::Ecdsa {
+            hash: Alg::SHA256,
+            r: Buffer::from(&sig.r_bytes()[..]),
+            s: Buffer::from(&sig.s_bytes()[..]),
         }
-        out
     }
 }
 
@@ -335,6 +348,39 @@ fn trial_digests_match_host_calculator() {
             .nv(idx.name(), &[0, 0, 0, 7], 2, NvOp::UnsignedLe)
             .digest()
     );
+
+    // PolicyCounterTimer, PolicyPhysicalPresence and PolicyTemplate.
+    tpm.policy_restart(&mut t).unwrap();
+    let clock_gt_0 = 0u64.to_be_bytes();
+    tpm.policy_counter_timer(&mut t, &clock_gt_0, 8, NvOp::UnsignedGt)
+        .expect("counter_timer");
+    tpm.policy_physical_presence(&mut t)
+        .expect("physical_presence");
+    let th = template_hash(Alg::SHA256, &Public::sealed_data(Alg::SHA256)).unwrap();
+    tpm.policy_template(&mut t, &th).expect("template");
+    assert_eq!(
+        tpm.policy_get_digest(&mut t).unwrap(),
+        PolicyBuilder::new(Alg::SHA256)
+            .unwrap()
+            .counter_timer(&clock_gt_0, 8, NvOp::UnsignedGt)
+            .physical_presence()
+            .template(&th)
+            .digest()
+    );
+
+    // A trial session issues no PolicySigned ticket, even when asked.
+    tpm.policy_restart(&mut t).unwrap();
+    let ahash = policy_signed_ahash(Alg::SHA256, t.nonce_tpm(), -30, &[], b"").unwrap();
+    let tk = tpm
+        .policy_signed(
+            &mut t,
+            ext.handle,
+            ext.name.as_slice(),
+            &PolicyAuthArgs::new().with_nonce_tpm().expiration(-30),
+            &ext.sign(&ahash),
+        )
+        .expect("trial policy_signed with expiration");
+    assert!(tk.is_null(), "{tk:?}");
 
     // A trial session cannot authorize anything; an HMAC session is no
     // policy session.
@@ -1108,6 +1154,634 @@ fn policy_commands_need_a_policy_session() {
             .digest()
     );
     tpm.flush_session(s).unwrap();
+}
+
+fn unseal_by<T: Transport>(
+    tpm: &mut Tpm<T>,
+    obj: Handle,
+    name: &Buffer,
+    s: &mut Session,
+) -> purecrypto_tpm::Result<Vec<u8>> {
+    tpm.unseal(
+        obj,
+        name.as_slice(),
+        &mut Auth::Session {
+            session: s,
+            auth_value: b"",
+        },
+    )
+}
+
+fn is_tpm_error<T>(r: &purecrypto_tpm::Result<T>) -> bool {
+    matches!(r, Err(Error::Tpm(_)))
+}
+
+/// PolicyAuthorize for real: an approved policy signed by a host key, the
+/// signature checked by `TPM2_VerifySignature` (the key loaded public-only
+/// under the owner hierarchy), the `TPMT_TK_VERIFIED` ticket satisfying
+/// PolicyAuthorize in a policy session that then unseals.
+#[test]
+fn policy_authorize_with_host_signed_approval() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let ext = ExtKey::load_in(&mut tpm, rh::OWNER);
+    let policy_ref = b"approved-by-host";
+    let policy = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .authorize(ext.name.as_slice(), policy_ref)
+        .into_digest();
+    let parent = srk(&mut tpm);
+    let secret = b"released by an approved policy";
+    let (obj, name) = seal(&mut tpm, &parent, &policy_sealed(&policy), secret, b"");
+
+    // Approve PolicyCommandCode(Unseal): sign H(approvedPolicy || policyRef)
+    // with the key's Name algorithm and have the TPM check it.
+    let approved = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .command_code(cc::UNSEAL)
+        .into_digest();
+    let ahash = authorize_ahash(Alg::SHA256, &approved, policy_ref).unwrap();
+    let ticket = tpm
+        .verify_signature(ext.handle, &ahash, &ext.sign(&ahash))
+        .expect("verify_signature");
+    assert_eq!(ticket.tag, st::VERIFIED);
+    assert!(!ticket.is_null(), "owner-hierarchy key gets a real ticket");
+
+    let mut s = policy_session(&mut tpm);
+    tpm.policy_command_code(&mut s, cc::UNSEAL).unwrap();
+    tpm.policy_authorize(
+        &mut s,
+        &approved,
+        policy_ref,
+        ext.name.as_slice(),
+        Some(&ticket),
+    )
+    .expect("policy_authorize");
+    assert_eq!(tpm.policy_get_digest(&mut s).unwrap(), policy);
+    let out = unseal_by(&mut tpm, obj, &name, &mut s).expect("unseal via PolicyAuthorize");
+    assert_eq!(out, secret);
+
+    // A second, independently approved policy opens the same object.
+    let approved2 = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .auth_value()
+        .command_code(cc::UNSEAL)
+        .into_digest();
+    let ahash2 = authorize_ahash(Alg::SHA256, &approved2, policy_ref).unwrap();
+    let ticket2 = tpm
+        .verify_signature(ext.handle, &ahash2, &ext.sign(&ahash2))
+        .expect("verify_signature 2");
+    tpm.policy_auth_value(&mut s).unwrap();
+    tpm.policy_command_code(&mut s, cc::UNSEAL).unwrap();
+    tpm.policy_authorize(
+        &mut s,
+        &approved2,
+        policy_ref,
+        ext.name.as_slice(),
+        Some(&ticket2),
+    )
+    .expect("policy_authorize 2");
+    let out = unseal_by(&mut tpm, obj, &name, &mut s).expect("unseal via approval 2");
+    assert_eq!(out, secret);
+
+    // The first ticket does not approve the second policy...
+    tpm.policy_auth_value(&mut s).unwrap();
+    tpm.policy_command_code(&mut s, cc::UNSEAL).unwrap();
+    let r = tpm.policy_authorize(
+        &mut s,
+        &approved2,
+        policy_ref,
+        ext.name.as_slice(),
+        Some(&ticket),
+    );
+    assert!(is_tpm_error(&r), "{r:?}");
+    // ...nor does any ticket for another policyRef...
+    let r = tpm.policy_authorize(
+        &mut s,
+        &approved2,
+        b"other-ref",
+        ext.name.as_slice(),
+        Some(&ticket2),
+    );
+    assert!(is_tpm_error(&r), "{r:?}");
+    // ...and a real session refuses the null ticket.
+    let r = tpm.policy_authorize(&mut s, &approved2, policy_ref, ext.name.as_slice(), None);
+    assert!(is_tpm_error(&r), "{r:?}");
+    // The approved digest must be the current one.
+    tpm.policy_restart(&mut s).unwrap();
+    let r = tpm.policy_authorize(
+        &mut s,
+        &approved,
+        policy_ref,
+        ext.name.as_slice(),
+        Some(&ticket),
+    );
+    assert_eq!(rc_base(&r.unwrap_err()), RC_VALUE);
+    // A hash-check ticket is caught before it is sent.
+    assert!(matches!(
+        tpm.policy_authorize(
+            &mut s,
+            &approved,
+            policy_ref,
+            ext.name.as_slice(),
+            Some(&Ticket::null_hashcheck()),
+        ),
+        Err(Error::Usage(_))
+    ));
+    tpm.flush_session(s).unwrap();
+    tpm.flush_context(obj).unwrap();
+    tpm.flush_context(parent.handle).unwrap();
+    tpm.flush_context(ext.handle).unwrap();
+
+    // The same key loaded in TPM_RH_NULL only earns null tickets.
+    let ext = ExtKey::load(&mut tpm);
+    let t = tpm
+        .verify_signature(ext.handle, &ahash, &ext.sign(&ahash))
+        .expect("verify_signature (null hierarchy)");
+    assert!(t.is_null(), "{t:?}");
+    tpm.flush_context(ext.handle).unwrap();
+}
+
+/// PolicyAuthorize with the approval signed by a TPM key (`TPM2_Sign`) and
+/// verified by the TPM with the same key.
+#[test]
+fn policy_authorize_with_tpm_signed_approval() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let parent = srk(&mut tpm);
+    let blob = tpm
+        .create(
+            parent.handle,
+            parent.name.as_slice(),
+            &SensitiveCreate::default(),
+            &Public::ecc_signing(Alg::SHA256),
+            &mut Auth::Password(b""),
+        )
+        .expect("create signer");
+    let signer = tpm
+        .load(
+            parent.handle,
+            parent.name.as_slice(),
+            &blob.private,
+            &blob.public,
+            &mut Auth::Password(b""),
+        )
+        .expect("load signer");
+    let policy_ref = b"approved-by-tpm-key";
+    let approved = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .command_code(cc::UNSEAL)
+        .into_digest();
+    let ahash = authorize_ahash(Alg::SHA256, &approved, policy_ref).unwrap();
+    let sig = tpm
+        .sign(
+            signer.handle,
+            signer.name.as_slice(),
+            &ahash,
+            &SigScheme::Ecdsa { hash: Alg::SHA256 },
+            &Ticket::null_hashcheck(),
+            &mut Auth::Password(b""),
+        )
+        .expect("sign approval");
+    let ticket = tpm
+        .verify_signature(signer.handle, &ahash, &sig)
+        .expect("verify_signature");
+    assert!(!ticket.is_null());
+    // PolicyAuthorize only needs the key's Name, not the loaded key.
+    tpm.flush_context(signer.handle).unwrap();
+
+    let policy = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .authorize(signer.name.as_slice(), policy_ref)
+        .into_digest();
+    let secret = b"approved with a TPM-resident key";
+    let (obj, name) = seal(&mut tpm, &parent, &policy_sealed(&policy), secret, b"");
+    let mut s = policy_session(&mut tpm);
+    tpm.policy_command_code(&mut s, cc::UNSEAL).unwrap();
+    tpm.policy_authorize(
+        &mut s,
+        &approved,
+        policy_ref,
+        signer.name.as_slice(),
+        Some(&ticket),
+    )
+    .expect("policy_authorize");
+    let out = unseal_by(&mut tpm, obj, &name, &mut s).expect("unseal");
+    assert_eq!(out, secret);
+    tpm.flush_session(s).unwrap();
+    tpm.flush_context(obj).unwrap();
+    tpm.flush_context(parent.handle).unwrap();
+}
+
+/// PolicyAuthorizeNV: the approved policy digest lives in an NV index;
+/// rewriting the index changes the policy without touching the object.
+#[test]
+fn policy_authorize_nv_unseals() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let attrs = NvAttributes::new(NvType::Ordinary)
+        .with(NvAttributes::OWNERWRITE)
+        .with(NvAttributes::OWNERREAD)
+        .with(NvAttributes::NO_DA);
+    let mut idx = tpm
+        .nv_define_space(
+            Handle(rh::OWNER),
+            b"",
+            &NvPublic::new(Handle(0x0150_0F31), Alg::SHA256, attrs, 34),
+            &mut Auth::Password(b""),
+        )
+        .expect("define");
+    let parent = srk(&mut tpm);
+    let r = (|| -> purecrypto_tpm::Result<()> {
+        let pw = || Auth::Password(b"");
+        let approved = PolicyBuilder::new(Alg::SHA256)?
+            .command_code(cc::UNSEAL)
+            .into_digest();
+        tpm.nv_write(
+            NvAuthHandle::Owner,
+            &mut idx,
+            &authorize_nv_contents(Alg::SHA256, &approved)?,
+            0,
+            &mut pw(),
+        )?;
+        // The Name of the *written* index.
+        let policy = PolicyBuilder::new(Alg::SHA256)?
+            .authorize_nv(idx.name())
+            .into_digest();
+
+        // The trial digest matches the host calculator.
+        let mut t = tpm.start_trial_session(&SessionOptions::new(Alg::SHA256))?;
+        tpm.policy_command_code(&mut t, cc::UNSEAL)?;
+        tpm.policy_authorize_nv(&mut t, NvAuthHandle::Owner, &idx, &mut pw())?;
+        assert_eq!(tpm.policy_get_digest(&mut t)?, policy);
+        tpm.flush_session(t)?;
+
+        let secret = b"approved through NV";
+        let (obj, name) = seal(&mut tpm, &parent, &policy_sealed(&policy), secret, b"");
+        let mut s = policy_session(&mut tpm);
+        tpm.policy_command_code(&mut s, cc::UNSEAL)?;
+        tpm.policy_authorize_nv(&mut s, NvAuthHandle::Owner, &idx, &mut pw())?;
+        assert_eq!(unseal_by(&mut tpm, obj, &name, &mut s)?, secret);
+
+        // A digest that is not the stored one is refused.
+        tpm.policy_auth_value(&mut s)?;
+        tpm.policy_command_code(&mut s, cc::UNSEAL)?;
+        let e = tpm.policy_authorize_nv(&mut s, NvAuthHandle::Owner, &idx, &mut pw());
+        assert!(is_tpm_error(&e), "{e:?}");
+
+        // Approve PolicyAuthValue + PolicyCommandCode instead.
+        let approved2 = PolicyBuilder::new(Alg::SHA256)?
+            .auth_value()
+            .command_code(cc::UNSEAL)
+            .into_digest();
+        tpm.nv_write(
+            NvAuthHandle::Owner,
+            &mut idx,
+            &authorize_nv_contents(Alg::SHA256, &approved2)?,
+            0,
+            &mut pw(),
+        )?;
+        tpm.policy_restart(&mut s)?;
+        tpm.policy_auth_value(&mut s)?;
+        tpm.policy_command_code(&mut s, cc::UNSEAL)?;
+        tpm.policy_authorize_nv(&mut s, NvAuthHandle::Owner, &idx, &mut pw())?;
+        assert_eq!(unseal_by(&mut tpm, obj, &name, &mut s)?, secret);
+        // The old approval is gone.
+        tpm.policy_command_code(&mut s, cc::UNSEAL)?;
+        let e = tpm.policy_authorize_nv(&mut s, NvAuthHandle::Owner, &idx, &mut pw());
+        assert!(is_tpm_error(&e), "{e:?}");
+
+        tpm.flush_session(s)?;
+        tpm.flush_context(obj)?;
+        Ok(())
+    })();
+    tpm.flush_context(parent.handle).unwrap();
+    tpm.nv_undefine_space(Handle(rh::OWNER), &idx, &mut Auth::Password(b""))
+        .expect("undefine");
+    r.expect("policy_authorize_nv flow");
+}
+
+/// PolicySigned with a negative expiration returns a ticket that
+/// PolicyTicket replays in a later session without a new signature.
+#[test]
+fn policy_ticket_replays_policy_signed() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let ext = ExtKey::load_in(&mut tpm, rh::OWNER);
+    let policy_ref = b"ticketed-signature";
+    let policy = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .signed(ext.name.as_slice(), policy_ref)
+        .into_digest();
+    let parent = srk(&mut tpm);
+    let secret = b"opened by a ticket";
+    let (obj, name) = seal(&mut tpm, &parent, &policy_sealed(&policy), secret, b"");
+
+    let mut s = policy_session(&mut tpm);
+    // No expiration: no ticket.
+    let args = PolicyAuthArgs::new()
+        .with_nonce_tpm()
+        .policy_ref(policy_ref);
+    let ahash = policy_signed_ahash(Alg::SHA256, s.nonce_tpm(), 0, &[], policy_ref).unwrap();
+    let tk = tpm
+        .policy_signed(
+            &mut s,
+            ext.handle,
+            ext.name.as_slice(),
+            &args,
+            &ext.sign(&ahash),
+        )
+        .expect("policy_signed");
+    assert!(tk.is_null() && tk.timeout.is_empty(), "{tk:?}");
+    assert_eq!(unseal_by(&mut tpm, obj, &name, &mut s).unwrap(), secret);
+
+    // Expiration -600: a ticket, valid for ten minutes.
+    let args = args.expiration(-600);
+    let ahash = policy_signed_ahash(Alg::SHA256, s.nonce_tpm(), -600, &[], policy_ref).unwrap();
+    let tk = tpm
+        .policy_signed(
+            &mut s,
+            ext.handle,
+            ext.name.as_slice(),
+            &args,
+            &ext.sign(&ahash),
+        )
+        .expect("policy_signed with expiration");
+    assert!(!tk.is_null(), "{tk:?}");
+    assert_eq!(tk.ticket.tag, st::AUTH_SIGNED);
+    assert_eq!(tk.ticket.hierarchy, Handle(rh::OWNER));
+    assert!(!tk.timeout.is_empty());
+    assert_eq!(unseal_by(&mut tpm, obj, &name, &mut s).unwrap(), secret);
+    tpm.flush_session(s).unwrap();
+    // The signing key is no longer needed.
+    tpm.flush_context(ext.handle).unwrap();
+
+    let mut s2 = policy_session(&mut tpm);
+    tpm.policy_ticket(&mut s2, &tk, &[], policy_ref, ext.name.as_slice())
+        .expect("policy_ticket");
+    assert_eq!(
+        tpm.policy_get_digest(&mut s2).unwrap(),
+        PolicyBuilder::new(Alg::SHA256)
+            .unwrap()
+            .ticket(tk.ticket.tag, ext.name.as_slice(), policy_ref)
+            .unwrap()
+            .digest()
+    );
+    assert_eq!(
+        unseal_by(&mut tpm, obj, &name, &mut s2).expect("unseal via ticket"),
+        secret
+    );
+    // The ticket is bound to its policyRef, Name and HMAC.
+    let r = tpm.policy_ticket(&mut s2, &tk, &[], b"other-ref", ext.name.as_slice());
+    assert!(is_tpm_error(&r), "{r:?}");
+    let r = tpm.policy_ticket(&mut s2, &tk, &[], policy_ref, parent.name.as_slice());
+    assert!(is_tpm_error(&r), "{r:?}");
+    let mut bad = tk.clone();
+    bad.ticket.digest.0[0] ^= 1;
+    let r = tpm.policy_ticket(&mut s2, &bad, &[], policy_ref, ext.name.as_slice());
+    assert!(is_tpm_error(&r), "{r:?}");
+
+    tpm.flush_session(s2).unwrap();
+    tpm.flush_context(obj).unwrap();
+    tpm.flush_context(parent.handle).unwrap();
+}
+
+/// The same for PolicySecret: its ticket stands in for the owner auth.
+#[test]
+fn policy_ticket_replays_policy_secret() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let owner = permanent_name(Handle(rh::OWNER));
+    let policy_ref = b"ticketed-secret";
+    let policy = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .secret(&owner, policy_ref)
+        .into_digest();
+    let parent = srk(&mut tpm);
+    let secret = b"owner secret, by ticket";
+    let (obj, name) = seal(&mut tpm, &parent, &policy_sealed(&policy), secret, b"");
+
+    let mut s = policy_session(&mut tpm);
+    let tk = tpm
+        .policy_secret(
+            &mut s,
+            Handle(rh::OWNER),
+            &owner,
+            &PolicyAuthArgs::new()
+                .with_nonce_tpm()
+                .policy_ref(policy_ref)
+                .expiration(-600),
+            &mut Auth::Password(b""),
+        )
+        .expect("policy_secret with expiration");
+    assert_eq!(tk.ticket.tag, st::AUTH_SECRET);
+    assert!(!tk.is_null(), "{tk:?}");
+    assert_eq!(unseal_by(&mut tpm, obj, &name, &mut s).unwrap(), secret);
+    tpm.flush_session(s).unwrap();
+
+    let mut s2 = policy_session(&mut tpm);
+    tpm.policy_ticket(&mut s2, &tk, &[], policy_ref, &owner)
+        .expect("policy_ticket");
+    assert_eq!(tpm.policy_get_digest(&mut s2).unwrap(), policy);
+    assert_eq!(
+        unseal_by(&mut tpm, obj, &name, &mut s2).expect("unseal via ticket"),
+        secret
+    );
+    tpm.flush_session(s2).unwrap();
+    tpm.flush_context(obj).unwrap();
+    tpm.flush_context(parent.handle).unwrap();
+}
+
+/// PolicyTemplate: a storage parent whose USER role only allows creating
+/// children from one template.
+#[test]
+fn policy_template_limits_create() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let child = Public::sealed_data(Alg::SHA256);
+    let th = template_hash(Alg::SHA256, &child).unwrap();
+    let policy = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .template(&th)
+        .into_digest();
+    let mut t = tpm
+        .start_trial_session(&SessionOptions::new(Alg::SHA256))
+        .unwrap();
+    tpm.policy_template(&mut t, &th).unwrap();
+    assert_eq!(tpm.policy_get_digest(&mut t).unwrap(), policy);
+    tpm.flush_session(t).unwrap();
+
+    let mut tmpl = Public::ecc_storage_parent(Alg::SHA256);
+    tmpl.auth_policy = Buffer::from(&policy[..]);
+    tmpl.attributes = ObjectAttributes(
+        (tmpl.attributes.0 & !ObjectAttributes::USER_WITH_AUTH) | ObjectAttributes::NO_DA,
+    );
+    let parent = tpm
+        .create_primary(
+            Handle(rh::OWNER),
+            &SensitiveCreate::default(),
+            &tmpl,
+            &mut Auth::Password(b""),
+        )
+        .expect("create_primary");
+    let sens = SensitiveCreate {
+        user_auth: Buffer::empty(),
+        data: Buffer::from(&b"templated child"[..]),
+    };
+    let mut s = policy_session(&mut tpm);
+    tpm.policy_template(&mut s, &th).unwrap();
+    let mut auth = Auth::Session {
+        session: &mut s,
+        auth_value: b"",
+    };
+    tpm.create(
+        parent.handle,
+        parent.name.as_slice(),
+        &sens,
+        &child,
+        &mut auth,
+    )
+    .expect("create from the allowed template");
+
+    // Any other template is refused.
+    let mut other = Public::sealed_data(Alg::SHA256);
+    other.attributes = other.attributes.with(ObjectAttributes::NO_DA);
+    tpm.policy_template(&mut s, &th).unwrap();
+    let e = tpm
+        .create(
+            parent.handle,
+            parent.name.as_slice(),
+            &sens,
+            &other,
+            &mut Auth::Session {
+                session: &mut s,
+                auth_value: b"",
+            },
+        )
+        .unwrap_err();
+    assert_eq!(rc_base(&e), RC_POLICY_FAIL, "{e}");
+    tpm.flush_session(s).unwrap();
+    tpm.flush_context(parent.handle).unwrap();
+}
+
+/// PolicyCounterTimer: assertions on the TPM's clock and reset counter,
+/// checked when asserted.
+#[test]
+fn policy_counter_timer_checks_clock() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    // TPMS_TIME_INFO offsets: time 0, clock 8, resetCount 16,
+    // restartCount 20, safe 24.
+    let zero = 0u64.to_be_bytes();
+    let policy = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .counter_timer(&zero, 8, NvOp::UnsignedGt)
+        .into_digest();
+    let parent = srk(&mut tpm);
+    let secret = b"while the clock runs";
+    let (obj, name) = seal(&mut tpm, &parent, &policy_sealed(&policy), secret, b"");
+
+    let mut s = policy_session(&mut tpm);
+    tpm.policy_counter_timer(&mut s, &zero, 8, NvOp::UnsignedGt)
+        .expect("clock > 0");
+    assert_eq!(unseal_by(&mut tpm, obj, &name, &mut s).unwrap(), secret);
+
+    // A false assertion fails at once.
+    let e = tpm.policy_counter_timer(&mut s, &u64::MAX.to_be_bytes(), 8, NvOp::UnsignedGe);
+    assert!(is_tpm_error(&e), "{e:?}");
+    // resetCount equals the one ReadClock reports.
+    let now = tpm.read_clock().unwrap();
+    tpm.policy_counter_timer(
+        &mut s,
+        &now.clock_info.reset_count.to_be_bytes(),
+        16,
+        NvOp::Eq,
+    )
+    .expect("resetCount ==");
+    let e = tpm.policy_counter_timer(
+        &mut s,
+        &now.clock_info.reset_count.wrapping_add(1).to_be_bytes(),
+        16,
+        NvOp::Eq,
+    );
+    assert!(is_tpm_error(&e), "{e:?}");
+
+    tpm.flush_session(s).unwrap();
+    tpm.flush_context(obj).unwrap();
+    tpm.flush_context(parent.handle).unwrap();
+}
+
+/// `TPM2_DictionaryAttackParameters` round-trips through the TPM
+/// properties, and `TPM2_DictionaryAttackLockReset` clears the failure
+/// counter left by one wrong password on a DA-protected object.
+#[test]
+fn dictionary_attack_parameters_and_lock_reset() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let prop = |tpm: &mut Tpm<SimulatorTransport>, p: u32| {
+        tpm.get_tpm_property(p)
+            .expect("get_tpm_property")
+            .expect("property reported")
+    };
+    let max = prop(&mut tpm, pt::MAX_AUTH_FAIL);
+    let interval = prop(&mut tpm, pt::LOCKOUT_INTERVAL);
+    let recovery = prop(&mut tpm, pt::LOCKOUT_RECOVERY);
+    let pw = || Auth::Password(b"");
+
+    tpm.dictionary_attack_parameters(
+        &DaParameters::new(max + 5, interval + 1, recovery),
+        &mut pw(),
+    )
+    .expect("set DA parameters");
+    let changed = (
+        prop(&mut tpm, pt::MAX_AUTH_FAIL),
+        prop(&mut tpm, pt::LOCKOUT_INTERVAL),
+    );
+    tpm.dictionary_attack_parameters(&DaParameters::new(max, interval, recovery), &mut pw())
+        .expect("restore DA parameters");
+    assert_eq!(changed, (max + 5, interval + 1));
+    assert_eq!(prop(&mut tpm, pt::MAX_AUTH_FAIL), max);
+    assert_eq!(prop(&mut tpm, pt::LOCKOUT_INTERVAL), interval);
+    assert_eq!(prop(&mut tpm, pt::LOCKOUT_RECOVERY), recovery);
+
+    // One deliberate failure on a DA-protected (no noDA) object...
+    let parent = srk(&mut tpm);
+    let (obj, name) = seal(
+        &mut tpm,
+        &parent,
+        &Public::sealed_data(Alg::SHA256),
+        b"DA-protected",
+        b"right",
+    );
+    assert_eq!(prop(&mut tpm, pt::LOCKOUT_COUNTER), 0);
+    assert!(
+        tpm.unseal(obj, name.as_slice(), &mut Auth::Password(b"wrong"))
+            .is_err()
+    );
+    let counted = prop(&mut tpm, pt::LOCKOUT_COUNTER);
+    // ...cleared again by the lockout authority.
+    tpm.dictionary_attack_lock_reset(&mut pw())
+        .expect("DA lock reset");
+    let after = prop(&mut tpm, pt::LOCKOUT_COUNTER);
+    let out = tpm.unseal(obj, name.as_slice(), &mut Auth::Password(b"right"));
+    tpm.flush_context(obj).unwrap();
+    tpm.flush_context(parent.handle).unwrap();
+    if interval != 0 {
+        assert_eq!(counted, 1, "the failure is counted");
+    }
+    assert_eq!(after, 0);
+    assert_eq!(
+        out.expect("unseal with the right password"),
+        b"DA-protected"
+    );
 }
 
 // ----- wire recorder -------------------------------------------------------
