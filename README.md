@@ -47,6 +47,10 @@ crate is 0.x.
   `LoadExternal`, `ContextSave`/`ContextLoad`, `EvictControl`,
   `FlushContext`; `HierarchyChangeAuth`, `Clear`,
   `DictionaryAttackLockReset`/`Parameters`; TCG EK and SRK templates.
+- **Hierarchy and platform administration**: `HierarchyControl`,
+  `SetPrimaryPolicy`, `ChangeEPS`/`ChangePPS`, `ClearControl`,
+  `PCR_Allocate`, `PCR_SetAuthPolicy`/`SetAuthValue`, `PP_Commands`,
+  `SetAlgorithmSet`, `ClockRateAdjust`.
 - **NV storage**: define/undefine (including `UndefineSpaceSpecial`),
   read/write (chunked), counters, bit fields, extend indices, read/write/global
   locks, `NV_ChangeAuth`, with index Names kept in step automatically.
@@ -75,10 +79,7 @@ crate is 0.x.
   usually bind (`Unseal`, the NV data commands, `Duplicate`, `Sign`); hash
   any other command with `Command::new(..).with_handle(..).with_params(..)`.
   See the `session` module docs for the exact policy status.
-- Hierarchy and platform administration: `HierarchyControl`,
-  `SetPrimaryPolicy`, `ChangeEPS`/`ChangePPS`, `ClearControl`,
-  `PCR_Allocate`, `PCR_SetAuthPolicy`/`SetAuthValue`,
-  `PP_Commands`, `ClockRateAdjust`, `FieldUpgrade*`.
+- Field upgrade (`FieldUpgradeStart`/`FieldUpgradeData`, `FirmwareRead`).
 - ECDAA / SM2 two-phase key exchange (`Commit`, `EC_Ephemeral`,
   `ZGen_2Phase`), `CertifyX509`, `EncryptDecrypt` (v1; `EncryptDecrypt2` is
   there), the attached-component and ACT commands.
