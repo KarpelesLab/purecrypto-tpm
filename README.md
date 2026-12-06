@@ -38,7 +38,10 @@ crate is 0.x.
   tickets), `PolicyAuthorizeNV`, `PolicyTicket`, `PolicyCounterTimer`,
   `PolicyTemplate`, `PolicyPhysicalPresence`, `PolicyGetDigest`,
   `PolicyRestart`; plus a host-side `PolicyBuilder` that computes the same
-  digests without a TPM.
+  digests without a TPM, and `command::Command`, which computes a command's
+  `cpHash` / `nameHash` ahead of time (for `PolicyCpHash`, `PolicyNameHash`
+  and a signed `cpHashA`) from the same marshalling the command methods
+  send.
 - **Objects**: `CreatePrimary`, `Create`, `Load`, `CreateLoaded` (including
   derived objects), `Unseal`, `ReadPublic`, `ObjectChangeAuth`,
   `LoadExternal`, `ContextSave`/`ContextLoad`, `EvictControl`,
@@ -68,9 +71,10 @@ crate is 0.x.
 
 ### Not implemented yet
 
-- `cpHash`-limited policies beyond passing `cpHashA` through (no helper
-  computes a command's `cpHash` ahead of time). See the `session` module docs
-  for the exact policy status.
+- Ahead-of-time `cpHash` constructors exist only for the commands policies
+  usually bind (`Unseal`, the NV data commands, `Duplicate`, `Sign`); hash
+  any other command with `Command::new(..).with_handle(..).with_params(..)`.
+  See the `session` module docs for the exact policy status.
 - Hierarchy and platform administration: `HierarchyControl`,
   `SetPrimaryPolicy`, `ChangeEPS`/`ChangePPS`, `ClearControl`,
   `PCR_Allocate`, `PCR_SetAuthPolicy`/`SetAuthValue`,

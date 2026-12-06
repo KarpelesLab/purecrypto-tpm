@@ -130,7 +130,9 @@
 //! session per command may audit, and the TPM only audits through HMAC
 //! sessions.
 //!
-//! Not yet: `cpHash`-limited policies beyond passing `cpHashA` through.
+//! `cpHash`- and `nameHash`-limited policies (PolicyCpHash, PolicyNameHash,
+//! the `cpHashA` of PolicySigned / PolicySecret / PolicyTicket) get their
+//! hashes from [`Command`](crate::command::Command), computed ahead of time.
 
 use alloc::string::String;
 #[cfg(any(test, feature = "std"))]
