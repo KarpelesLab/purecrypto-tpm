@@ -1,6 +1,6 @@
 //! Attestation commands (Part 3, §18, §31.16): `Quote`, `CertifyCreation`,
-//! `Certify`, `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`
-//! and `NV_Certify`.
+//! `Certify`, `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`,
+//! `NV_Certify` and `CertifyX509`.
 //!
 //! Each returns the attestation as the verbatim `TPMS_ATTEST` bytes plus the
 //! signature over them ([`AttestResult`]). Check the signature before
@@ -16,6 +16,10 @@
 //! [`Tpm::certify_with_passwords`] and [`Tpm::get_time_with_passwords`] are
 //! shorthands for the all-password case. [`crate::verify`] checks the
 //! results host-side.
+//!
+//! [`Tpm::certify_x509`] is different: instead of a `TPMS_ATTEST` the TPM
+//! signs an X.509 `TBSCertificate` assembled from a caller-supplied partial
+//! certificate and the fields it adds itself ([`CertifyX509Result`]).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -64,6 +68,157 @@ impl AttestResult {
             attest_bytes,
             signature,
         })
+    }
+}
+
+/// The outcome of `TPM2_CertifyX509` (Part 3, §18.8).
+///
+/// The TPM signed the DER `TBSCertificate` made of the caller's
+/// `partialCertificate` and [`added_to_certificate`](Self::added_to_certificate);
+/// [`tbs_certificate`](Self::tbs_certificate) reassembles it, and
+/// [`crate::verify::verify_signature`] over those bytes checks the
+/// signature. Wrapping the result into a complete `Certificate`
+/// (`SEQUENCE { tbs, signatureAlgorithm, BIT STRING signature }`, with the
+/// signature DER-encoded for ECDSA) is left to the caller.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct CertifyX509Result {
+    /// `addedToCertificate`: a DER `SEQUENCE` of the fields the TPM filled
+    /// in: `version` (`[0] INTEGER 2`), `serialNumber`, the `signature`
+    /// `AlgorithmIdentifier` if the partial certificate had none, and the
+    /// certified key's `subjectPublicKeyInfo`.
+    pub added_to_certificate: Buffer,
+    /// `tbsDigest`: the digest, with the signing scheme's hash, of the DER
+    /// `TBSCertificate` that was signed.
+    pub tbs_digest: Buffer,
+    /// The signature over `tbs_digest`.
+    pub signature: Signature,
+}
+
+impl CertifyX509Result {
+    /// Reassembles the DER `TBSCertificate` the TPM signed, from the
+    /// `partial` certificate given to [`Tpm::certify_x509`] and
+    /// [`added_to_certificate`](Self::added_to_certificate) (RFC 5280,
+    /// §4.1): `version`, `serialNumber`, `signature`, `issuer`, `validity`,
+    /// `subject`, `subjectPublicKeyInfo`, `extensions`.
+    ///
+    /// `partial` is the `SEQUENCE` of an optional `signature`
+    /// `AlgorithmIdentifier`, `issuer`, `validity`, `subject` and the
+    /// `[3]` extensions, as the TPM requires it. The result's digest with the
+    /// signature's hash equals [`tbs_digest`](Self::tbs_digest) for a TPM
+    /// that follows the reference implementation; check the signature over
+    /// it with [`crate::verify::verify_signature`].
+    pub fn tbs_certificate(&self, partial: &[u8]) -> Result<Vec<u8>> {
+        let bad = |what| Error::Malformed(what);
+        let p = der::children(der::sequence(partial, "partialCertificate")?)?;
+        let (seqs, exts): (Vec<&[u8]>, Vec<&[u8]>) =
+            p.into_iter().partition(|e| e[0] == der::SEQUENCE);
+        if exts.len() != 1 || exts[0][0] != der::EXTENSIONS || !(3..=4).contains(&seqs.len()) {
+            return Err(bad(
+                "partialCertificate is not [sigAlg] issuer validity subject [3]",
+            ));
+        }
+        let a = der::children(der::sequence(
+            self.added_to_certificate.as_slice(),
+            "addedToCertificate",
+        )?)?;
+        // version [0], serialNumber INTEGER, [signature,] subjectPublicKeyInfo.
+        let want = if seqs.len() == 3 { 4 } else { 3 };
+        if a.len() != want
+            || a[0][0] != der::VERSION
+            || a[1][0] != der::INTEGER
+            || a[2..].iter().any(|e| e[0] != der::SEQUENCE)
+        {
+            return Err(bad("unexpected addedToCertificate layout"));
+        }
+        let sig_alg = if seqs.len() == 4 { seqs[0] } else { a[2] };
+        let names = &seqs[seqs.len() - 3..];
+        let spki = a[a.len() - 1];
+        let parts = [
+            a[0], a[1], sig_alg, names[0], names[1], names[2], spki, exts[0],
+        ];
+        let len: usize = parts.iter().map(|e| e.len()).sum();
+        let mut out = Vec::with_capacity(len + 6);
+        out.push(der::SEQUENCE);
+        der::push_len(len, &mut out);
+        for e in parts {
+            out.extend_from_slice(e);
+        }
+        Ok(out)
+    }
+}
+
+/// The few DER operations [`CertifyX509Result::tbs_certificate`] needs:
+/// splitting a constructed value into its encoded children. Bounds-checked;
+/// only the definite length forms are accepted.
+mod der {
+    use alloc::vec::Vec;
+
+    use crate::error::{Error, Result};
+
+    pub(super) const INTEGER: u8 = 0x02;
+    pub(super) const SEQUENCE: u8 = 0x30;
+    /// `[0] EXPLICIT` (the `TBSCertificate` version).
+    pub(super) const VERSION: u8 = 0xA0;
+    /// `[3] EXPLICIT` (the `TBSCertificate` extensions).
+    pub(super) const EXTENSIONS: u8 = 0xA3;
+
+    /// Splits off the first element of `buf`: `(whole element, contents
+    /// offset)`.
+    fn element(buf: &[u8]) -> Result<(&[u8], usize)> {
+        const BAD: Error = Error::Malformed("bad DER element");
+        let (&tag, rest) = buf.split_first().ok_or(BAD)?;
+        if tag & 0x1F == 0x1F {
+            return Err(Error::Malformed("multi-byte DER tags are not supported"));
+        }
+        let (&l0, rest) = rest.split_first().ok_or(BAD)?;
+        let (len, hdr) = if l0 < 0x80 {
+            (usize::from(l0), 2)
+        } else {
+            let n = usize::from(l0 & 0x7F);
+            if n == 0 || n > 3 || rest.len() < n {
+                return Err(BAD);
+            }
+            let len = rest[..n]
+                .iter()
+                .fold(0usize, |acc, &b| acc << 8 | usize::from(b));
+            (len, 2 + n)
+        };
+        let end = hdr.checked_add(len).ok_or(BAD)?;
+        let whole = buf.get(..end).ok_or(BAD)?;
+        Ok((whole, hdr))
+    }
+
+    /// The contents of `buf`, which must be exactly one `SEQUENCE`.
+    pub(super) fn sequence<'a>(buf: &'a [u8], what: &'static str) -> Result<&'a [u8]> {
+        let (whole, hdr) = element(buf)?;
+        if whole[0] != SEQUENCE || whole.len() != buf.len() {
+            return Err(Error::Malformed(what));
+        }
+        Ok(&whole[hdr..])
+    }
+
+    /// The encoded elements that make up `contents`.
+    pub(super) fn children(mut contents: &[u8]) -> Result<Vec<&[u8]>> {
+        let mut v = Vec::new();
+        while !contents.is_empty() {
+            let (whole, _) = element(contents)?;
+            contents = &contents[whole.len()..];
+            v.push(whole);
+        }
+        Ok(v)
+    }
+
+    /// Appends a DER definite length.
+    pub(super) fn push_len(len: usize, out: &mut Vec<u8>) {
+        if len < 0x80 {
+            out.push(len as u8);
+        } else {
+            let bytes = len.to_be_bytes();
+            let skip = bytes.iter().take_while(|&&b| b == 0).count();
+            out.push(0x80 | (bytes.len() - skip) as u8);
+            out.extend_from_slice(&bytes[skip..]);
+        }
     }
 }
 
@@ -371,6 +526,58 @@ impl<T: Transport> Tpm<T> {
         AttestResult::read(&resp.params)
     }
 
+    /// `TPM2_CertifyX509` (Part 3, §18.8): have `sign_key` sign an X.509
+    /// certificate for the loaded object `object`.
+    ///
+    /// `partial_certificate` is a DER `SEQUENCE` holding, in order, an
+    /// optional `signature` `AlgorithmIdentifier` (the TPM supplies one if
+    /// it is absent), `issuer`, `validity`, `subject` and the `[3]`
+    /// `extensions`; the extensions must contain a `keyUsage` consistent
+    /// with the object's attributes (and, if present, a TCG `TPMA_OBJECT`
+    /// extension equal to them). The TPM adds `version`, a `serialNumber`
+    /// derived from the certificate contents and both keys' Names, and the
+    /// object's `subjectPublicKeyInfo`, and signs the resulting
+    /// `TBSCertificate`; see [`CertifyX509Result::tbs_certificate`].
+    ///
+    /// Two handles need authorization, in this order: `object` (ADMIN role)
+    /// and `sign_key` (USER role); see [`certify`](Tpm::certify) for the
+    /// shape of `auth`. The `reserved` parameter (formerly
+    /// `qualifyingData`) is sent empty, as the specification requires.
+    #[allow(clippy::too_many_arguments)]
+    pub fn certify_x509(
+        &mut self,
+        object: Handle,
+        object_name: &[u8],
+        sign_key: Handle,
+        sign_key_name: &[u8],
+        scheme: &SigScheme,
+        partial_certificate: &[u8],
+        auth: &mut Auth<'_>,
+    ) -> Result<CertifyX509Result> {
+        let mut p = Vec::new();
+        data_2b(&[], &mut p)?; // reserved
+        scheme.marshal(&mut p);
+        marshal_tpm2b(partial_certificate, &mut p)
+            .map_err(|_| Error::Usage("partial certificate too long"))?;
+        let resp = self.run(
+            cc::CERTIFY_X509,
+            &[object, sign_key],
+            &[object_name, sign_key_name],
+            &p,
+            auth,
+            0,
+        )?;
+        let mut r = Reader::new(&resp.params);
+        let added_to_certificate = Buffer(r.tpm2b()?.to_vec());
+        let tbs_digest = Buffer(r.tpm2b()?.to_vec());
+        let signature = Signature::unmarshal(&mut r)?;
+        Ok(CertifyX509Result {
+            added_to_certificate,
+            tbs_digest,
+            signature,
+        })
+    }
+
     /// The common shape of `TPM2_GetTime` and `TPM2_GetCommandAuditDigest`:
     /// handles `(privacy, signHandle)`, parameters
     /// `(qualifyingData, inScheme)`, response `(TPM2B_ATTEST, TPMT_SIGNATURE)`.
@@ -407,4 +614,83 @@ fn two_passwords<'a>(first: &'a [u8], second: &'a [u8]) -> Auth<'a> {
         AuthEntry::Password(first),
         AuthEntry::Password(second),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        der::push_len(content.len(), &mut v);
+        v.extend_from_slice(content);
+        v
+    }
+
+    #[test]
+    fn der_lengths() {
+        for (len, enc) in [
+            (0usize, &[0x00][..]),
+            (0x7F, &[0x7F]),
+            (0x80, &[0x81, 0x80]),
+            (0x1234, &[0x82, 0x12, 0x34]),
+        ] {
+            let mut v = Vec::new();
+            der::push_len(len, &mut v);
+            assert_eq!(v, enc);
+        }
+    }
+
+    #[test]
+    fn tbs_reassembly() {
+        let alg = tlv(0x30, &tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 2]));
+        let name = tlv(0x30, &[0xAA; 200]);
+        let validity = tlv(0x30, &[0xBB; 3]);
+        let exts = tlv(0xA3, &tlv(0x30, &[0xCC; 5]));
+        let version = tlv(0xA0, &tlv(0x02, &[2]));
+        let serial = tlv(0x02, &[0x11; 20]);
+        let spki = tlv(0x30, &[0xDD; 91]);
+        let cat = |parts: &[&Vec<u8>]| {
+            parts
+                .iter()
+                .flat_map(|p| p.iter().copied())
+                .collect::<Vec<u8>>()
+        };
+        let expected = tlv(
+            0x30,
+            &cat(&[
+                &version, &serial, &alg, &name, &validity, &name, &spki, &exts,
+            ]),
+        );
+
+        // The partial certificate has no signature algorithm: the TPM adds it.
+        let partial = tlv(0x30, &cat(&[&name, &validity, &name, &exts]));
+        let res = CertifyX509Result {
+            added_to_certificate: Buffer(tlv(0x30, &cat(&[&version, &serial, &alg, &spki]))),
+            tbs_digest: Buffer::empty(),
+            signature: Signature::Null,
+        };
+        assert_eq!(res.tbs_certificate(&partial).unwrap(), expected);
+
+        // The caller supplied it.
+        let partial4 = tlv(0x30, &cat(&[&alg, &name, &validity, &name, &exts]));
+        let res4 = CertifyX509Result {
+            added_to_certificate: Buffer(tlv(0x30, &cat(&[&version, &serial, &spki]))),
+            ..res.clone()
+        };
+        assert_eq!(res4.tbs_certificate(&partial4).unwrap(), expected);
+
+        // Mismatched layouts and truncations fail cleanly.
+        assert!(res.tbs_certificate(&partial4).is_err());
+        assert!(res4.tbs_certificate(&partial).is_err());
+        for n in 0..partial.len() {
+            assert!(res.tbs_certificate(&partial[..n]).is_err());
+        }
+        let mut trailing = partial.clone();
+        trailing.push(0);
+        assert!(res.tbs_certificate(&trailing).is_err());
+        assert!(res.tbs_certificate(&[0x30, 0x80, 0x00, 0x00]).is_err());
+        assert!(res.tbs_certificate(&[0x30, 0x84, 0, 0, 0, 1, 0]).is_err());
+        assert!(res.tbs_certificate(&[0x3F, 0x00]).is_err());
+    }
 }
