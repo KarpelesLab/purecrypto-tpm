@@ -16,6 +16,9 @@ repository = "https://github.com/KarpelesLab/purecrypto-tpm"
 license = "MIT"
 keywords = ["tpm", "tpm2", "security", "crypto", "sealing"]
 categories = ["cryptography", "hardware-support"]
+# The cargo-fuzz harness is a separate package (own `[workspace]`); keep it
+# out of the published crate.
+exclude = ["fuzz/"]
 
 [lib]
 name = "purecrypto_tpm"

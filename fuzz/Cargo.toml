@@ -1,0 +1,55 @@
+# cargo-fuzz harness for purecrypto-tpm's untrusted-input path.
+#
+# This is a standalone package with its own (empty) `[workspace]` so the main
+# crate's builds, CI and `cargo publish` never see it. Run with nightly:
+#
+#   cargo install cargo-fuzz
+#   cd fuzz && cargo +nightly fuzz run unmarshal -- -max_total_time=60
+#
+# Targets:
+#   unmarshal  - the marshal `Reader` and every `Unmarshal` impl
+#   capability - `TPM2_GetCapability` response decoding
+#   response   - full response unframing (`Tpm::run`) behind real commands,
+#                via an in-memory transport that replies with the fuzz input
+
+[package]
+name = "purecrypto-tpm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+# No default features: the fuzzed code is the no_std core, and without `std`
+# the transient-warning retry loop does not sleep, keeping executions fast.
+[dependencies.purecrypto-tpm]
+path = ".."
+default-features = false
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "unmarshal"
+path = "fuzz_targets/unmarshal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capability"
+path = "fuzz_targets/capability.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response"
+path = "fuzz_targets/response.rs"
+test = false
+doc = false
+bench = false
