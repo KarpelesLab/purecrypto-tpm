@@ -573,12 +573,59 @@ impl<T: Transport> Tpm<T> {
         Ok(r.tpm2b()?.to_vec())
     }
 
-    /// `TPM2_PolicyRestart` (Part 3, §23.5): reset the session's policy
+    /// `TPM2_PolicyRestart` (Part 3, §11.2): reset the session's policy
     /// (digest and recorded assertions) without ending it, e.g. after a
     /// branch failed.
     pub fn policy_restart(&mut self, session: &mut Session) -> Result<()> {
         self.policy_run(cc::POLICY_RESTART, session, &[])?;
         session.set_policy_auth(PolicyAuth::None);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth_ticket_bytes(tag: u16, hierarchy: u32, digest: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        marshal_tpm2b(&[1, 2, 3, 4, 5, 6, 7, 8], &mut v).unwrap(); // timeout
+        tag.marshal(&mut v);
+        hierarchy.marshal(&mut v);
+        marshal_tpm2b(digest, &mut v).unwrap();
+        v
+    }
+
+    #[test]
+    fn auth_ticket_parses_strictly() {
+        let v = auth_ticket_bytes(st::AUTH_SIGNED, rh::OWNER, &[9; 32]);
+        let t = AuthTicket::parse(&v).unwrap();
+        assert_eq!(t.timeout.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(t.ticket.tag, st::AUTH_SIGNED);
+        assert_eq!(t.ticket.hierarchy, Handle(rh::OWNER));
+        assert!(!t.is_null());
+        // Every strict prefix fails, as do trailing bytes.
+        for n in 0..v.len() {
+            assert!(AuthTicket::parse(&v[..n]).is_err(), "prefix {n}");
+        }
+        let mut long = v.clone();
+        long.push(0);
+        assert!(AuthTicket::parse(&long).is_err());
+
+        let null = AuthTicket::parse(&auth_ticket_bytes(st::AUTH_SECRET, rh::NULL, &[])).unwrap();
+        assert!(null.is_null());
+        // A verified ticket is not a TPMT_TK_AUTH.
+        assert!(AuthTicket::parse(&auth_ticket_bytes(st::VERIFIED, rh::OWNER, &[])).is_err());
+    }
+
+    #[test]
+    fn auth_ticket_new_checks_tag() {
+        assert!(AuthTicket::new(Buffer::empty(), Ticket::null_hashcheck()).is_err());
+        let t = Ticket {
+            tag: st::AUTH_SECRET,
+            hierarchy: Handle(rh::OWNER),
+            digest: Buffer(alloc::vec![1; 32]),
+        };
+        assert!(AuthTicket::new(Buffer::empty(), t).is_ok());
     }
 }
