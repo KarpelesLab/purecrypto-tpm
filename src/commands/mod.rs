@@ -10,8 +10,9 @@
 //! [`dictionary_attack`] (lockout reset and parameters), [`nv`] (NV index
 //! storage), [`policy`] (policy assertions on policy and trial sessions),
 //! [`sign`] (signing, verification, hashing, HMAC and sequences),
-//! [`crypto_ops`] (ECDH, RSA and symmetric encryption), [`attest`] (quotes,
-//! certifications and the audit-digest reports), [`audit`] (command audit
+//! [`crypto_ops`] (ECDH, two-phase key exchange, the ECDAA commit, RSA and
+//! symmetric encryption), [`attest`] (quotes, certifications, `CertifyX509`
+//! and the audit-digest reports), [`audit`] (command audit
 //! and its host-side tracker), [`credential`] (`MakeCredential` /
 //! `ActivateCredential`) and [`duplication`] (`Duplicate`, `Rewrap`,
 //! `Import`). The methods marshal the parameter

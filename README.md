@@ -59,13 +59,17 @@ crate is 0.x.
   typed, paged `GetCapability` (properties, algorithms, commands, curves,
   handles, PCR banks).
 - **Key operations**: `Sign`, `VerifySignature`, hash and HMAC sequences,
-  `EventSequenceComplete`, `HMAC`, `ECDH_KeyGen`/`ZGen`,
-  `RSA_Encrypt`/`Decrypt`, `EncryptDecrypt2`.
-- **Attestation**: `Quote`, `Certify`, `CertifyCreation`, `NV_Certify`,
-  `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`,
+  `EventSequenceComplete`, `HMAC`, `ECDH_KeyGen`/`ZGen`, two-phase key
+  exchange (`EC_Ephemeral`, `ZGen_2Phase` with ECDH, ECMQV or SM2),
+  ECDAA anonymous signing (`Commit` + `Sign`), EC-Schnorr,
+  `RSA_Encrypt`/`Decrypt`, `EncryptDecrypt`, `EncryptDecrypt2`.
+- **Attestation**: `Quote`, `Certify`, `CertifyCreation`, `NV_Certify`
+  (contents and digest forms), `CertifyX509` (with `TBSCertificate`
+  reassembly), `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`,
   `SetCommandCodeAuditStatus`, with host-side tracking of session and command
   audit digests; host-side
-  verification of signatures (RSASSA, RSA-PSS, ECDSA on P-256/384/521),
+  verification of signatures (RSASSA, RSA-PSS, ECDSA and EC-Schnorr on
+  P-256/384/521, ECDAA against its commitment),
   quotes (nonce, PCR selection, PCR digest), certifications and time
   attestations.
 - **Credentials and duplication**: `MakeCredential` (on the TPM or
@@ -80,9 +84,9 @@ crate is 0.x.
   any other command with `Command::new(..).with_handle(..).with_params(..)`.
   See the `session` module docs for the exact policy status.
 - Field upgrade (`FieldUpgradeStart`/`FieldUpgradeData`, `FirmwareRead`).
-- ECDAA / SM2 two-phase key exchange (`Commit`, `EC_Ephemeral`,
-  `ZGen_2Phase`), `CertifyX509`, `EncryptDecrypt` (v1; `EncryptDecrypt2` is
-  there), the attached-component and ACT commands.
+- The attached-component and ACT commands. Full DAA verification against
+  an issuer credential (pairings on BN curves), and a DER encoder for
+  building `CertifyX509` partial certificates (the caller supplies the DER).
 - `Create` sends `outsideInfo` and `creationPCR` empty.
 - Transports: Linux character devices and the TCP simulator protocol only;
   no Windows TBS, no `tpm2-abrmd` D-Bus, no async API.
