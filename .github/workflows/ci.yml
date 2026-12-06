@@ -117,14 +117,14 @@ jobs:
         run: cargo build --target ${{ matrix.target }} --no-default-features
 
   msrv:
-    name: MSRV (Rust 1.88)
+    name: MSRV (Rust 1.95)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
       # Keep this pin in sync with `rust-version` in Cargo.toml.
-      - name: Install Rust 1.88 (declared MSRV)
-        uses: dtolnay/rust-toolchain@1.88
+      - name: Install Rust 1.95 (declared MSRV)
+        uses: dtolnay/rust-toolchain@1.95
 
       - name: Cache
         uses: Swatinem/rust-cache@v2
