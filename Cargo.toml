@@ -48,3 +48,12 @@ simulator = ["std"]
 purecrypto = { version = "0.10", default-features = false, features = ["alloc", "hash", "cipher", "ec", "rsa", "rng"] }
 
 [dev-dependencies]
+
+# The examples open the OS transports, so they need the default features.
+[[example]]
+name = "tpm_info"
+required-features = ["device", "simulator"]
+
+[[example]]
+name = "seal_unseal"
+required-features = ["device", "simulator"]

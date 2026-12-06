@@ -126,7 +126,26 @@ tpm.flush_context(sess.handle)?;
 - Policy sessions (`PolicyPCR`, `PolicySecret`, …) and policy-gated objects.
 - NV storage, persistent objects (`EvictControl`), quoting/attestation.
 - RSA storage parents and a richer `TPMT_PUBLIC` parser.
-- Integration tests against `swtpm` in CI.
+
+Already done: integration tests against `swtpm` run in CI on every push.
+
+## Examples
+
+Runnable programs live in [`examples/`](examples). Choose the TPM with an
+argument (`sim:HOST:PORT` or `dev:PATH`) or the `PURECRYPTO_TPM_SIM` /
+`PURECRYPTO_TPM_DEVICE` environment variables. Without either, they use
+`/dev/tpmrm0`.
+
+```sh
+# Random bytes plus a capability dump: manufacturer, firmware, PCR banks,
+# algorithms, commands, curves, handles, clock.
+PURECRYPTO_TPM_SIM=127.0.0.1:2321 cargo run --example tpm_info
+cargo run --example tpm_info -- dev:/dev/tpmrm0
+
+# Seal a secret under a transient storage parent and unseal it over an HMAC
+# session (assumes an empty owner auth; flushes everything it creates).
+cargo run --example seal_unseal -- sim:127.0.0.1:2321
+```
 
 ## Development
 
@@ -152,6 +171,21 @@ Without `PURECRYPTO_TPM_SIM` the integration tests skip themselves, so a bare
 `cargo test` runs only the unit tests. CI (`.github/workflows/ci.yml`) runs
 fmt/clippy/docs, `no_std` builds, the MSRV check, and the swtpm integration
 job; `release-plz` publishes to crates.io.
+
+### Fuzzing
+
+Everything that parses TPM responses (the `marshal::Reader`, every
+`Unmarshal` impl, capability decoding, and the response unframer behind the
+commands) has [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets in
+[`fuzz/`](fuzz). It is a separate package with its own `[workspace]`, so normal
+builds, CI and `cargo publish` ignore it. It needs a nightly toolchain:
+
+```sh
+cargo install cargo-fuzz
+cd fuzz
+cargo +nightly fuzz list                      # unmarshal, capability, response
+cargo +nightly fuzz run response -- -max_total_time=300 -malloc_limit_mb=64
+```
 
 ## License
 
