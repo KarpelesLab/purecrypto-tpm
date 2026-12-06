@@ -1253,6 +1253,11 @@ impl Template {
     /// with its `unique` field replaced by `TPMS_DERIVE { label, context }`
     /// (Part 2, §12.2.3.12).
     ///
+    /// The derived key comes from the parent's KDF, so `public` must have
+    /// [`ObjectAttributes::SENSITIVE_DATA_ORIGIN`] **clear**: the TPM answers
+    /// `TPM_RC_ATTRIBUTES` otherwise. The stock templates
+    /// ([`Public::ecc_signing`], …) set it.
+    ///
     /// Fails with [`Error::Usage`] if `label` or `context` exceeds
     /// [`LABEL_MAX_BUFFER`] bytes.
     pub fn derived(public: &Public, label: &[u8], context: &[u8]) -> Result<Self> {
