@@ -2,36 +2,55 @@
 //!
 //! This crate speaks the TPM 2.0 command/response wire protocol (TCG *TPM 2.0
 //! Library Specification*, Parts 1–4) directly, with no `tpm2-tss`, no C, and
-//! no foreign code. The session cryptography it needs — SHA-2 for object
-//! Names and `cpHash`/`rpHash`, HMAC for HMAC sessions, KDFa (and AES-CFB,
-//! for parameter encryption once it is wired in) — is drawn from the sibling
-//! [`purecrypto`] crate.
+//! no foreign code. The cryptography it needs (SHA-2 for object Names and
+//! `cpHash`/`rpHash`, HMAC, KDFa/KDFe, AES-CFB parameter encryption, ECDH
+//! and RSA-OAEP for salted sessions and credentials, ECDSA/RSA signature
+//! verification) is drawn from the sibling [`purecrypto`] crate.
 //!
 //! # Layers
 //!
-//! 1. **Marshalling** ([`marshal`]) — the big-endian
+//! 1. **Marshalling** ([`marshal`]): the big-endian
 //!    [`Marshal`](marshal::Marshal)/[`Unmarshal`](marshal::Unmarshal) traits
-//!    every TPM structure is built from.
-//! 2. **Types** ([`types`]) — the TPM constants (`TPM_CC`, `TPM_RC`,
-//!    `TPM_ALG_ID`, handles …) and the structure subset this crate uses.
-//! 3. **Transport** ([`transport`]) — a [`Transport`](transport::Transport)
+//!    every TPM structure is built from, over a bounds-checked
+//!    [`Reader`](marshal::Reader).
+//! 2. **Types** ([`types`]): the TPM constants (`TPM_CC`, `TPM_ST`,
+//!    `TPM_ALG_ID`, handles, …) and the structures: the full `TPMT_PUBLIC`
+//!    with Names and key templates, NV public areas, signatures and tickets,
+//!    `TPMS_ATTEST`, decoded capabilities and `TPMT_SENSITIVE`.
+//! 3. **Transport** ([`transport`]): a [`Transport`](transport::Transport)
 //!    trait with two `std` backends: the Linux character device
 //!    ([`DeviceTransport`](transport::DeviceTransport)) and the
 //!    Microsoft/swtpm simulator socket
 //!    ([`SimulatorTransport`](transport::SimulatorTransport)).
-//! 4. **Sessions** ([`session`]) — KDFa and HMAC authorization sessions
-//!    (unsalted, bound or unbound). Salted sessions and parameter encryption
-//!    are not implemented yet.
-//! 5. **Commands** ([`commands`]) — typed wrappers (`Startup`, `GetRandom`,
-//!    `GetCapability` with decoded results, `PCR_Read`/`Extend`/`Event`/
-//!    `Reset`, `ReadClock`, `Hash`, `CreatePrimary`, `Create`, `Load`,
-//!    `Unseal`, …) dispatched through [`Tpm`].
+//! 4. **Sessions** ([`session`]): HMAC, policy and trial sessions, unbound
+//!    or bound, unsalted or salted ([`SaltKey`](session::SaltKey)), with
+//!    AES-CFB or XOR parameter encryption, up to three per command.
+//! 5. **Commands** ([`commands`]): typed methods on [`Tpm`] for objects and
+//!    sealing, contexts and persistence, hierarchies, NV storage, PCRs,
+//!    policy assertions, signing and hashing, ECDH/RSA/symmetric operations,
+//!    attestation, credential activation and duplication. [`Auth`] describes
+//!    each command's authorization area.
+//!
+//! Host-side helpers that need no TPM:
+//!
+//! * [`policy`]: [`PolicyBuilder`](policy::PolicyBuilder) computes policy
+//!   digests (an object's or NV index's `authPolicy`).
+//! * [`verify`]: checks signatures, quotes, certifications and time
+//!   attestations against a key's public area.
+//! * [`credential`]: `MakeCredential` for a credential issuer, and import
+//!   blobs that wrap an externally generated key to a TPM storage parent.
 //!
 //! # Status
 //!
-//! Early. The wire codec, the read-only command set, typed capability
-//! queries, HMAC sessions and a create/load/unseal sealing flow are the
-//! initial milestone. Many structures and commands are not yet modelled.
+//! The protocol, sessions and most of the command set an application needs
+//! are implemented and tested against swtpm: sealing (to an auth value or a
+//! policy), salted and encrypted sessions, the common policy assertions, NV
+//! storage, signing, quotes and certifications with host-side verification,
+//! credential activation and import. Not covered yet: some policy
+//! assertions (see [`session`]), hierarchy/platform administration
+//! (`HierarchyControl`, dictionary-attack, `PCR_Allocate`, …), ECDAA /
+//! two-phase key exchange, and transports beyond Linux devices and the TCP
+//! simulator. The API may still change between 0.x releases.
 //!
 //! # `no_std`
 //!
@@ -67,3 +86,9 @@ mod tpm;
 pub use error::{Error, Result, TpmRc};
 pub use session::Session;
 pub use tpm::{Auth, AuthEntry, Tpm};
+
+// Compile the README's Rust code blocks as doctests (they open OS transports
+// and use `std`, so only with the default features).
+#[cfg(all(doctest, feature = "device", feature = "simulator"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
