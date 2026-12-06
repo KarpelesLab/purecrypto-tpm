@@ -59,6 +59,43 @@ pub mod se {
 
 /// `TPM_CC` — command codes (Part 2, §6.5).
 pub mod cc {
+    // ----- Enhanced authorization (policy) commands, Part 3 §23 -----------
+    /// `TPM2_PolicyNV`.
+    pub const POLICY_NV: u32 = 0x0000_0149;
+    /// `TPM2_PolicySecret`.
+    pub const POLICY_SECRET: u32 = 0x0000_0151;
+    /// `TPM2_PolicySigned`.
+    pub const POLICY_SIGNED: u32 = 0x0000_0160;
+    /// `TPM2_PolicyAuthorize`.
+    pub const POLICY_AUTHORIZE: u32 = 0x0000_016A;
+    /// `TPM2_PolicyAuthValue`.
+    pub const POLICY_AUTH_VALUE: u32 = 0x0000_016B;
+    /// `TPM2_PolicyCommandCode`.
+    pub const POLICY_COMMAND_CODE: u32 = 0x0000_016C;
+    /// `TPM2_PolicyCpHash`.
+    pub const POLICY_CP_HASH: u32 = 0x0000_016E;
+    /// `TPM2_PolicyLocality`.
+    pub const POLICY_LOCALITY: u32 = 0x0000_016F;
+    /// `TPM2_PolicyNameHash`.
+    pub const POLICY_NAME_HASH: u32 = 0x0000_0170;
+    /// `TPM2_PolicyOR`.
+    pub const POLICY_OR: u32 = 0x0000_0171;
+    /// `TPM2_PolicyPCR`.
+    pub const POLICY_PCR: u32 = 0x0000_017F;
+    /// `TPM2_PolicyRestart`.
+    pub const POLICY_RESTART: u32 = 0x0000_0180;
+    /// `TPM2_PolicyPhysicalPresence`.
+    pub const POLICY_PHYSICAL_PRESENCE: u32 = 0x0000_0187;
+    /// `TPM2_PolicyDuplicationSelect`.
+    pub const POLICY_DUPLICATION_SELECT: u32 = 0x0000_0188;
+    /// `TPM2_PolicyGetDigest`.
+    pub const POLICY_GET_DIGEST: u32 = 0x0000_0189;
+    /// `TPM2_PolicyPassword`.
+    pub const POLICY_PASSWORD: u32 = 0x0000_018C;
+    /// `TPM2_PolicyNvWritten`.
+    pub const POLICY_NV_WRITTEN: u32 = 0x0000_018F;
+    // ----- end of policy commands ------------------------------------------
+
     /// `TPM2_Startup`.
     pub const STARTUP: u32 = 0x0000_0144;
     /// `TPM2_Shutdown`.

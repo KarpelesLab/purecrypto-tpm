@@ -52,6 +52,7 @@ extern crate std;
 
 pub mod error;
 pub mod marshal;
+pub mod policy;
 pub mod session;
 pub mod transport;
 pub mod types;
