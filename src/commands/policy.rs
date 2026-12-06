@@ -35,6 +35,15 @@
 //!   ordinary TPM key), and pass the resulting `TPMT_TK_VERIFIED` ticket.
 //! * [`Tpm::policy_authorize_nv`] does the same with the approved digest
 //!   stored in an NV index instead of signed.
+//!
+//! # Binding a session to one command
+//!
+//! [`Tpm::policy_cp_hash`] (or the `cpHashA` of [`PolicyAuthArgs`]) limits
+//! the session to one exact command and [`Tpm::policy_name_hash`] to one
+//! set of handles. [`Command`](crate::command::Command) computes those
+//! hashes ahead of time from the same parameter marshalling the command
+//! methods use; see the [`command`](crate::command) module for the caveats
+//! (an entity cannot bind its own policy to itself; no `decrypt` session).
 
 use alloc::vec::Vec;
 
@@ -62,7 +71,9 @@ pub struct PolicyAuthArgs<'a> {
     /// authorization to this session (and the expiration to its start).
     pub include_nonce_tpm: bool,
     /// `cpHashA`: limit the session to the command with this `cpHash`
-    /// (empty for no limit).
+    /// (empty for no limit), from
+    /// [`Command::cp_hash`](crate::command::Command::cp_hash) in the policy
+    /// session's hash algorithm.
     pub cp_hash_a: &'a [u8],
     /// `policyRef`: a value the authorizer binds to its approval; part of
     /// the policy digest.
@@ -344,7 +355,10 @@ impl<T: Transport> Tpm<T> {
     }
 
     /// `TPM2_PolicyCpHash` (Part 3, §23.13): the session may only authorize
-    /// the command whose `cpHash` is `cp_hash`.
+    /// the command whose `cpHash` is `cp_hash`, computed with
+    /// [`Command::cp_hash`](crate::command::Command::cp_hash) in the
+    /// session's hash algorithm. Do not authorize that command with a
+    /// `decrypt` session: the TPM hashes the parameters as received.
     pub fn policy_cp_hash(&mut self, session: &mut Session, cp_hash: &[u8]) -> Result<()> {
         let mut p = Vec::new();
         marshal_tpm2b(cp_hash, &mut p)?;
@@ -353,7 +367,9 @@ impl<T: Transport> Tpm<T> {
     }
 
     /// `TPM2_PolicyNameHash` (Part 3, §23.14): the authorized command's
-    /// handles must have the Names hashing to `name_hash`.
+    /// handles must have the Names hashing to `name_hash` (see
+    /// [`policy::name_hash`](crate::policy::name_hash) /
+    /// [`Command::name_hash`](crate::command::Command::name_hash)).
     pub fn policy_name_hash(&mut self, session: &mut Session, name_hash: &[u8]) -> Result<()> {
         let mut p = Vec::new();
         marshal_tpm2b(name_hash, &mut p)?;

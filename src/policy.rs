@@ -37,7 +37,7 @@
 //! | `PolicyAuthorize(keyName, ref)` | `d' = H(0…0 ‖ CC ‖ keyName)`, then `H(d' ‖ ref)` |
 //! | `PolicyNV(nvName, operandB, offset, op)` | `H(d ‖ CC ‖ H(operandB ‖ offset ‖ op) ‖ nvName)` |
 //! | `PolicyLocality(loc)` | `H(d ‖ CC ‖ loc)` |
-//! | `PolicyCpHash(cp)`, `PolicyNameHash(nh)` | `H(d ‖ CC ‖ cp)` / `H(d ‖ CC ‖ nh)` |
+//! | `PolicyCpHash(cp)`, `PolicyNameHash(nh)` | `H(d ‖ CC ‖ cp)` / `H(d ‖ CC ‖ nh)` (see [`Command::cp_hash`], [`name_hash`]) |
 //! | `PolicyNvWritten(yes)` | `H(d ‖ CC ‖ yes)` |
 //! | `PolicyDuplicationSelect(obj, parent, incl)` | `H(d ‖ CC ‖ [obj ‖] parent ‖ incl)` |
 //! | `PolicyPhysicalPresence` | `H(d ‖ CC)` |
@@ -45,6 +45,8 @@
 //! | `PolicyCounterTimer(operandB, offset, op)` | `H(d ‖ CC ‖ H(operandB ‖ offset ‖ op))` |
 //! | `PolicyTemplate(templateHash)` | `H(d ‖ CC ‖ templateHash)` |
 //! | `PolicyAuthorizeNV(nvName)` | `H(0…0 ‖ CC ‖ nvName)` |
+//!
+//! [`Command::cp_hash`]: crate::command::Command::cp_hash
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -267,13 +269,24 @@ impl PolicyBuilder {
     }
 
     /// `TPM2_PolicyCpHash` (Part 3, §23.13): only the command whose
-    /// `cpHash` is `cp_hash` may be authorized.
+    /// `cpHash` is `cp_hash` may be authorized. Compute it with
+    /// [`Command::cp_hash`](crate::command::Command::cp_hash), in this
+    /// policy's hash algorithm.
+    ///
+    /// The command's handles include the authorized entity, whose Name
+    /// covers its `authPolicy`, so this assertion belongs in a policy
+    /// approved through [`authorize`](Self::authorize) /
+    /// [`authorize_nv`](Self::authorize_nv) rather than in the entity's own
+    /// `authPolicy` (see the [`command`](crate::command) module).
     pub fn cp_hash(self, cp_hash: &[u8]) -> Self {
         self.extend(cc::POLICY_CP_HASH, &[cp_hash])
     }
 
     /// `TPM2_PolicyNameHash` (Part 3, §23.14): the command's handles must
-    /// have the Names hashing to `name_hash`.
+    /// have the Names hashing to `name_hash` (see [`name_hash`] and
+    /// [`Command::name_hash`](crate::command::Command::name_hash)). The same
+    /// caveat about the entity's own Name applies as for
+    /// [`cp_hash`](Self::cp_hash).
     pub fn name_hash(self, name_hash: &[u8]) -> Self {
         self.extend(cc::POLICY_NAME_HASH, &[name_hash])
     }
@@ -364,6 +377,15 @@ impl PolicyBuilder {
 /// (the contents of the creation command's `inPublic`, Part 3, §23.21).
 pub fn template_hash(alg: Alg, template: &Public) -> Result<Vec<u8>> {
     crypto::hash(alg, &template.to_bytes())
+}
+
+/// `nameHash = H_alg(Name1 || Name2 || …)`: the value of
+/// [`PolicyBuilder::name_hash`] / `TPM2_PolicyNameHash` (Part 3, §23.14)
+/// limiting a policy session to a command whose handles have exactly these
+/// `names`, in handle-area order (e.g. `[Name(object), Name(newParent)]`
+/// for `TPM2_Duplicate`). `alg` is the policy session's hash.
+pub fn name_hash(alg: Alg, names: &[&[u8]]) -> Result<Vec<u8>> {
+    crypto::hash_parts(alg, names)
 }
 
 /// The contents to write to the NV index of [`PolicyBuilder::authorize_nv`]

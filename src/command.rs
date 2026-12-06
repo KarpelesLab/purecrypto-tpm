@@ -197,6 +197,13 @@ impl Command {
         cp_hash(alg, self.code, &self.name_slices(), &self.params)
     }
 
+    /// `nameHash = H_alg(Name(handle1) || Name(handle2) || …)` (Part 3,
+    /// §23.14) of this command's handles; see
+    /// [`policy::name_hash`](crate::policy::name_hash).
+    pub fn name_hash(&self, alg: Alg) -> Result<Vec<u8>> {
+        crate::policy::name_hash(alg, &self.name_slices())
+    }
+
     /// `TPM2_Unseal(itemHandle)` (Part 3, §12.7), as sent by
     /// [`Tpm::unseal`](crate::Tpm::unseal). No parameters.
     pub fn unseal(item: Handle, item_name: &[u8]) -> Self {
@@ -274,7 +281,10 @@ impl Command {
 
     /// `TPM2_Duplicate(objectHandle, newParentHandle, encryptionKeyIn,
     /// symmetricAlg)` (Part 3, §13.1), as sent by
-    /// [`Tpm::duplicate`](crate::Tpm::duplicate).
+    /// [`Tpm::duplicate`](crate::Tpm::duplicate). Its
+    /// [`name_hash`](Self::name_hash) is `H(Name(object) ||
+    /// Name(newParent))`, the usual `PolicyNameHash` for "duplicate only to
+    /// this parent".
     pub fn duplicate(
         object: Handle,
         object_name: &[u8],
@@ -345,6 +355,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd.cp_hash(Alg::SHA256).unwrap(), expect);
+        let nh = crypto::hash(Alg::SHA256, &[0x40, 0, 0, 1, 0, 0x0B, 7, 7]).unwrap();
+        assert_eq!(cmd.name_hash(Alg::SHA256).unwrap(), nh);
         assert_eq!(cmd.clone(), cmd);
         assert!(!alloc::format!("{cmd:?}").contains("[1, 2, 3]"));
     }
