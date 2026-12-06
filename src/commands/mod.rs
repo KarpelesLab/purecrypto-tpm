@@ -3,13 +3,19 @@
 //! Each command is a method on [`Tpm`](crate::Tpm), grouped into submodules by
 //! area: [`misc`] (startup, randomness, capability), [`pcr`] (PCR read/extend),
 //! [`session`] (start/flush authorization sessions), [`object`] (the
-//! create / load / unseal object lifecycle) and [`nv`] (NV index storage).
-//! The methods marshal the parameter area, call [`Tpm::run`](crate::Tpm), and
-//! unmarshal the reply into the result types defined here.
+//! create / load / unseal object lifecycle, `ReadPublic`, `ObjectChangeAuth`,
+//! `LoadExternal`), [`context`] (context save/load, persistence via
+//! `EvictControl`), [`hierarchy`] (`HierarchyChangeAuth`, `Clear`) and [`nv`]
+//! (NV index storage). The methods marshal the parameter area, call
+//! [`Tpm::run`](crate::Tpm), and unmarshal the reply into the result types
+//! defined here.
 
+use crate::error::Result;
 use crate::types::handles::Handle;
-use crate::types::structures::Buffer;
+use crate::types::structures::{Buffer, Public};
 
+pub mod context;
+pub mod hierarchy;
 pub mod misc;
 pub mod nv;
 pub mod object;
@@ -18,7 +24,10 @@ pub mod session;
 
 /// The outcome of `TPM2_CreatePrimary`: the loaded primary's transient handle,
 /// its Name, and the public area (kept verbatim for callers that want it).
+///
+/// [`public_area`](Self::public_area) parses the public area.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CreatePrimaryResult {
     /// Transient handle of the loaded primary object.
     pub handle: Handle,
@@ -31,7 +40,10 @@ pub struct CreatePrimaryResult {
 
 /// The outcome of `TPM2_Create`: the wrapped private blob and matching public
 /// area, the pair you re-`Load` under the same parent.
+///
+/// [`public_area`](Self::public_area) parses the public area.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CreateResult {
     /// `TPM2B_PRIVATE` inner bytes — the parent-encrypted sensitive blob.
     pub private: Buffer,
@@ -39,14 +51,75 @@ pub struct CreateResult {
     pub public: Buffer,
 }
 
-/// The outcome of `TPM2_Load`: the loaded object's transient handle and Name.
+/// The outcome of `TPM2_Load` and `TPM2_LoadExternal`: the loaded object's
+/// transient handle and Name.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LoadResult {
     /// Transient handle of the loaded object.
     pub handle: Handle,
     /// The object's Name.
     pub name: Buffer,
 }
+
+/// The outcome of `TPM2_CreateLoaded`: the loaded object's handle and Name,
+/// plus the private/public pair to re-`Load` it later (for an ordinary
+/// object) under the same parent.
+///
+/// [`public_area`](Self::public_area) parses the public area.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct CreateLoadedResult {
+    /// Transient handle of the loaded object.
+    pub handle: Handle,
+    /// `TPM2B_PRIVATE` inner bytes: the parent-wrapped sensitive area (empty
+    /// for a primary object, which cannot be re-loaded).
+    pub private: Buffer,
+    /// `TPM2B_PUBLIC` inner bytes: the object's public area, verbatim.
+    pub public: Buffer,
+    /// The object's Name.
+    pub name: Buffer,
+}
+
+/// The outcome of `TPM2_ReadPublic`.
+///
+/// Without an authorization session the response is not integrity-protected,
+/// so treat it as a claim. [`Public::name_from_bytes`] lets you check that
+/// `name` really is the hash of `public`, and comparing `name` with a Name
+/// you already trust pins the object.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ReadPublicResult {
+    /// `TPM2B_PUBLIC` inner bytes: the object's public area, verbatim.
+    pub public: Buffer,
+    /// The object's Name.
+    pub name: Buffer,
+    /// The object's Qualified Name (Part 1, §16), which chains its ancestors'
+    /// Names.
+    pub qualified_name: Buffer,
+}
+
+macro_rules! public_area_accessor {
+    ($($t:ty),*) => {$(
+        impl $t {
+            /// Parses [`public`](Self::public) into a [`Public`]. The bytes
+            /// are kept verbatim because the Name is their hash.
+            ///
+            /// Fails with [`Error::Malformed`](crate::Error::Malformed) if the
+            /// TPM returned a structure this crate does not model.
+            pub fn public_area(&self) -> Result<Public> {
+                Public::from_bytes(self.public.as_slice())
+            }
+        }
+    )*};
+}
+
+public_area_accessor!(
+    CreatePrimaryResult,
+    CreateResult,
+    CreateLoadedResult,
+    ReadPublicResult
+);
 
 /// The outcome of `TPM2_PCR_Read`.
 #[derive(Clone, Debug)]
