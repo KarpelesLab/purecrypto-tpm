@@ -232,6 +232,17 @@ pub mod cc {
     pub const IMPORT: u32 = 0x0000_0156;
     /// `TPM2_MakeCredential`.
     pub const MAKE_CREDENTIAL: u32 = 0x0000_0168;
+
+    // --- multi-authorization attestation & audit (Part 3, §17.6, §18, §31.16) ---
+    /// `TPM2_GetCommandAuditDigest`.
+    pub const GET_COMMAND_AUDIT_DIGEST: u32 = 0x0000_0133;
+    /// `TPM2_GetSessionAuditDigest`.
+    pub const GET_SESSION_AUDIT_DIGEST: u32 = 0x0000_014D;
+    /// `TPM2_NV_Certify`.
+    pub const NV_CERTIFY: u32 = 0x0000_0184;
+    /// `TPM2_EventSequenceComplete`.
+    pub const EVENT_SEQUENCE_COMPLETE: u32 = 0x0000_0185;
+    // --- end multi-authorization attestation & audit ---
 }
 
 /// `TPM_CAP` — capability groups for `TPM2_GetCapability`.

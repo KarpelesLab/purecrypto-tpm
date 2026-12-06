@@ -1,27 +1,35 @@
-//! Attestation commands (Part 3, §18): `Quote`, `CertifyCreation`,
-//! `Certify` and `GetTime`.
+//! Attestation commands (Part 3, §18, §31.16): `Quote`, `CertifyCreation`,
+//! `Certify`, `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`
+//! and `NV_Certify`.
 //!
 //! Each returns the attestation as the verbatim `TPMS_ATTEST` bytes plus the
 //! signature over them ([`AttestResult`]). Check the signature before
 //! trusting the parsed body; [`crate::verify::verify_quote`] does that, the
 //! nonce check and the PCR-digest check for a quote.
 //!
-//! `TPM2_Certify` and `TPM2_GetTime` need **two** authorizations (the
-//! certified object or the endorsement hierarchy, and the signing key). Until
-//! [`Auth`] can express more than one session, they are offered as
-//! [`Tpm::certify_with_passwords`] and [`Tpm::get_time_with_passwords`], which
-//! authorize both handles with password sessions.
+//! `TPM2_Certify`, `TPM2_GetTime`, `TPM2_NV_Certify` and the audit-digest
+//! commands need **two** authorizations (the certified object, the privacy
+//! administrator or the NV authorization, plus the signing key). Pass them as
+//! an [`Auth::Multi`] with one [`AuthEntry`] per authorized handle, in handle
+//! order; each entry may be a password or an HMAC session, and an
+//! [`AuthEntry::Extra`] session may follow for parameter encryption.
+//! [`Tpm::certify_with_passwords`] and [`Tpm::get_time_with_passwords`] are
+//! shorthands for the all-password case. [`crate::verify`] checks the
+//! results host-side.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::commands::nv::NvAuthHandle;
 use crate::error::{Error, Result};
 use crate::marshal::{Marshal, Reader, Unmarshal, marshal_tpm2b};
-use crate::tpm::{Auth, Tpm};
+use crate::session::permanent_name;
+use crate::tpm::{Auth, AuthEntry, Tpm};
 use crate::transport::Transport;
 use crate::types::attest::Attest;
-use crate::types::attributes::SessionAttributes;
-use crate::types::constants::{cc, rh, st};
+use crate::types::constants::{cc, rh};
 use crate::types::handles::Handle;
+use crate::types::nv::NvIndex;
 use crate::types::signature::{SigScheme, Signature, Ticket};
 use crate::types::structures::{Buffer, PcrSelectionList};
 
@@ -128,12 +136,46 @@ impl<T: Transport> Tpm<T> {
     }
 
     /// `TPM2_Certify` (Part 3, §18.2): have `sign_key` attest that the loaded
-    /// object `object` is resident in this TPM, authorizing the object (ADMIN
-    /// role) with password `object_auth` and the signing key (USER role) with
-    /// password `sign_auth`.
+    /// object `object` is resident in this TPM.
     ///
-    /// Password-only for now; a variant taking HMAC/policy sessions will
-    /// follow once multi-session authorization lands.
+    /// Two handles need authorization, in this order: `object` (ADMIN role:
+    /// its auth value, or a policy session if the object has
+    /// `adminWithPolicy`) and `sign_key` (USER role). `auth` therefore carries
+    /// two handle authorizations, normally an [`Auth::Multi`] of two
+    /// [`AuthEntry`] items (passwords, HMAC sessions or a mix), optionally
+    /// followed by an [`AuthEntry::Extra`] session for parameter encryption
+    /// of `qualifying_data` / the returned attestation. `object_name` and
+    /// `sign_key_name` are the handles' Names (needed by HMAC sessions; may be
+    /// empty with passwords only). `sign_key` may be `TPM_RH_NULL` (Name =
+    /// [`permanent_name`]) for an unsigned attestation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn certify(
+        &mut self,
+        object: Handle,
+        object_name: &[u8],
+        sign_key: Handle,
+        sign_key_name: &[u8],
+        qualifying_data: &[u8],
+        scheme: &SigScheme,
+        auth: &mut Auth<'_>,
+    ) -> Result<AttestResult> {
+        let mut p = Vec::new();
+        data_2b(qualifying_data, &mut p)?;
+        scheme.marshal(&mut p);
+        let resp = self.run(
+            cc::CERTIFY,
+            &[object, sign_key],
+            &[object_name, sign_key_name],
+            &p,
+            auth,
+            0,
+        )?;
+        AttestResult::read(&resp.params)
+    }
+
+    /// [`certify`](Tpm::certify) with both handles authorized by password
+    /// sessions: `object_auth` for the object, `sign_auth` for the signing
+    /// key.
     pub fn certify_with_passwords(
         &mut self,
         object: Handle,
@@ -143,25 +185,48 @@ impl<T: Transport> Tpm<T> {
         object_auth: &[u8],
         sign_auth: &[u8],
     ) -> Result<AttestResult> {
-        let mut p = Vec::new();
-        data_2b(qualifying_data, &mut p)?;
-        scheme.marshal(&mut p);
-        let params = self.run_two_passwords(
-            cc::CERTIFY,
-            [object, sign_key],
-            [object_auth, sign_auth],
-            &p,
-        )?;
-        AttestResult::read(&params)
+        self.certify(
+            object,
+            &[],
+            sign_key,
+            &[],
+            qualifying_data,
+            scheme,
+            &mut two_passwords(object_auth, sign_auth),
+        )
     }
 
     /// `TPM2_GetTime` (Part 3, §18.7): have `sign_key` sign the TPM's current
-    /// time and clock, authorizing the endorsement hierarchy (the privacy
-    /// administrator) with password `endorsement_auth` and the signing key
-    /// with password `sign_auth`.
+    /// time and clock.
     ///
-    /// Password-only for now; a variant taking HMAC/policy sessions will
-    /// follow once multi-session authorization lands.
+    /// Two handles need authorization, in this order: `privacy_admin` (must
+    /// be `TPM_RH_ENDORSEMENT`, authorized with the endorsement hierarchy's
+    /// auth) and `sign_key` (USER role). See [`certify`](Tpm::certify) for
+    /// the shape of `auth`; the privacy administrator's Name is computed
+    /// here.
+    pub fn get_time(
+        &mut self,
+        privacy_admin: Handle,
+        sign_key: Handle,
+        sign_key_name: &[u8],
+        qualifying_data: &[u8],
+        scheme: &SigScheme,
+        auth: &mut Auth<'_>,
+    ) -> Result<AttestResult> {
+        self.privacy_attest(
+            cc::GET_TIME,
+            privacy_admin,
+            sign_key,
+            sign_key_name,
+            qualifying_data,
+            scheme,
+            auth,
+        )
+    }
+
+    /// [`get_time`](Tpm::get_time) under `TPM_RH_ENDORSEMENT`, with both
+    /// handles authorized by password sessions: `endorsement_auth` for the
+    /// endorsement hierarchy, `sign_auth` for the signing key.
     pub fn get_time_with_passwords(
         &mut self,
         sign_key: Handle,
@@ -170,76 +235,176 @@ impl<T: Transport> Tpm<T> {
         endorsement_auth: &[u8],
         sign_auth: &[u8],
     ) -> Result<AttestResult> {
+        self.get_time(
+            Handle(rh::ENDORSEMENT),
+            sign_key,
+            &[],
+            qualifying_data,
+            scheme,
+            &mut two_passwords(endorsement_auth, sign_auth),
+        )
+    }
+
+    /// `TPM2_GetCommandAuditDigest` (Part 3, §18.5): have `sign_key` sign the
+    /// TPM's command-audit digest and the digest of the list of audited
+    /// command codes ([`CommandAuditInfo`]).
+    ///
+    /// Two handles need authorization, in this order: `privacy_handle` (must
+    /// be `TPM_RH_ENDORSEMENT`) and `sign_key` (USER role); see
+    /// [`certify`](Tpm::certify) for the shape of `auth`. The TPM resets the
+    /// audit digest after a report signed by a non-`NULL` key.
+    ///
+    /// [`CommandAuditInfo`]: crate::types::attest::CommandAuditInfo
+    pub fn get_command_audit_digest(
+        &mut self,
+        privacy_handle: Handle,
+        sign_key: Handle,
+        sign_key_name: &[u8],
+        qualifying_data: &[u8],
+        scheme: &SigScheme,
+        auth: &mut Auth<'_>,
+    ) -> Result<AttestResult> {
+        self.privacy_attest(
+            cc::GET_COMMAND_AUDIT_DIGEST,
+            privacy_handle,
+            sign_key,
+            sign_key_name,
+            qualifying_data,
+            scheme,
+            auth,
+        )
+    }
+
+    /// `TPM2_GetSessionAuditDigest` (Part 3, §18.6): have `sign_key` sign the
+    /// audit digest of the session `session` (one that has been used with
+    /// [`SessionAttributes::AUDIT`]), as a [`SessionAuditInfo`].
+    ///
+    /// Two handles need authorization, in this order: `privacy_admin` (must be
+    /// `TPM_RH_ENDORSEMENT`) and `sign_key` (USER role); see
+    /// [`certify`](Tpm::certify) for the shape of `auth`. `session` itself
+    /// needs no authorization.
+    ///
+    /// [`SessionAttributes::AUDIT`]: crate::types::attributes::SessionAttributes::AUDIT
+    /// [`SessionAuditInfo`]: crate::types::attest::SessionAuditInfo
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_session_audit_digest(
+        &mut self,
+        privacy_admin: Handle,
+        sign_key: Handle,
+        sign_key_name: &[u8],
+        session: Handle,
+        qualifying_data: &[u8],
+        scheme: &SigScheme,
+        auth: &mut Auth<'_>,
+    ) -> Result<AttestResult> {
         let mut p = Vec::new();
         data_2b(qualifying_data, &mut p)?;
         scheme.marshal(&mut p);
-        let params = self.run_two_passwords(
-            cc::GET_TIME,
-            [Handle(rh::ENDORSEMENT), sign_key],
-            [endorsement_auth, sign_auth],
+        // A session's Name is its handle (Part 1, §16), like a permanent
+        // handle's.
+        let admin_name = permanent_name(privacy_admin);
+        let session_name = permanent_name(session);
+        let resp = self.run(
+            cc::GET_SESSION_AUDIT_DIGEST,
+            &[privacy_admin, sign_key, session],
+            &[&admin_name, sign_key_name, &session_name],
             &p,
+            auth,
+            0,
         )?;
-        AttestResult::read(&params)
+        AttestResult::read(&resp.params)
     }
 
-    /// Runs a command with two handles, each authorized by a password
-    /// session, and returns its response parameter area.
+    /// `TPM2_NV_Certify` (Part 3, §31.16): have `sign_key` attest to `size`
+    /// bytes of the NV index `index` starting at `offset`
+    /// ([`NvCertifyInfo`]).
     ///
-    /// A stop-gap for the two-authorization attestation commands until
-    /// `Tpm::run` accepts several sessions. Password sessions carry no
-    /// nonces, so there is no session state to update and no response HMAC
-    /// to check.
-    fn run_two_passwords(
+    /// Two handles need authorization, in this order: `sign_key` (USER role;
+    /// may be `TPM_RH_NULL`) and `auth_handle` (the NV read authorization:
+    /// the owner/platform hierarchy or the index itself, as for
+    /// [`nv_read`](Tpm::nv_read)). See [`certify`](Tpm::certify) for the
+    /// shape of `auth`. The index must have been written and must not be
+    /// read-locked. `index` supplies the index's current Name, which is also
+    /// the Name the attestation reports.
+    ///
+    /// With `size` and `offset` both zero, a TPM implementing a recent
+    /// enough spec revision returns a [`NvDigestCertifyInfo`] (a digest of
+    /// the whole index) instead.
+    ///
+    /// [`NvCertifyInfo`]: crate::types::attest::NvCertifyInfo
+    /// [`NvDigestCertifyInfo`]: crate::types::attest::NvDigestCertifyInfo
+    #[allow(clippy::too_many_arguments)]
+    pub fn nv_certify(
+        &mut self,
+        sign_key: Handle,
+        sign_key_name: &[u8],
+        auth_handle: NvAuthHandle,
+        index: &NvIndex,
+        qualifying_data: &[u8],
+        scheme: &SigScheme,
+        size: u16,
+        offset: u16,
+        auth: &mut Auth<'_>,
+    ) -> Result<AttestResult> {
+        let mut p = Vec::new();
+        data_2b(qualifying_data, &mut p)?;
+        scheme.marshal(&mut p);
+        size.marshal(&mut p);
+        offset.marshal(&mut p);
+        let ah = match auth_handle {
+            NvAuthHandle::Owner => Handle(rh::OWNER),
+            NvAuthHandle::Platform => Handle(rh::PLATFORM),
+            NvAuthHandle::Index => index.handle(),
+        };
+        let ah_name = match auth_handle {
+            NvAuthHandle::Index => index.name().to_vec(),
+            _ => permanent_name(ah),
+        };
+        let resp = self.run(
+            cc::NV_CERTIFY,
+            &[sign_key, ah, index.handle()],
+            &[sign_key_name, &ah_name, index.name()],
+            &p,
+            auth,
+            0,
+        )?;
+        AttestResult::read(&resp.params)
+    }
+
+    /// The common shape of `TPM2_GetTime` and `TPM2_GetCommandAuditDigest`:
+    /// handles `(privacy, signHandle)`, parameters
+    /// `(qualifyingData, inScheme)`, response `(TPM2B_ATTEST, TPMT_SIGNATURE)`.
+    #[allow(clippy::too_many_arguments)]
+    fn privacy_attest(
         &mut self,
         code: u32,
-        handles: [Handle; 2],
-        auths: [&[u8]; 2],
-        params: &[u8],
-    ) -> Result<Vec<u8>> {
-        let mut area = Vec::new();
-        for pw in auths {
-            Handle(rh::PW).marshal(&mut area);
-            marshal_tpm2b(&[], &mut area)?; // nonceCaller
-            area.push(SessionAttributes::CONTINUE_SESSION);
-            marshal_tpm2b(pw, &mut area).map_err(|_| Error::Usage("auth value too long"))?;
-        }
-        let mut body = Vec::new();
-        for h in handles {
-            h.marshal(&mut body);
-        }
-        (area.len() as u32).marshal(&mut body);
-        body.extend_from_slice(&area);
-        body.extend_from_slice(params);
-
-        let total = u32::try_from(10 + body.len()).map_err(|_| Error::Usage("command too long"))?;
-        let mut frame = Vec::with_capacity(body.len() + 10);
-        st::SESSIONS.marshal(&mut frame);
-        total.marshal(&mut frame);
-        code.marshal(&mut frame);
-        frame.extend_from_slice(&body);
-
-        let mut attempt = 0;
-        loop {
-            let resp = self.transport_mut().transmit(&frame)?;
-            let mut r = Reader::new(&resp);
-            let tag = r.u16()?;
-            let size = r.u32()? as usize;
-            let rc = r.u32()?;
-            // TPM_RC_YIELDED / TPM_RC_TESTING / TPM_RC_RETRY: resubmit.
-            if matches!(rc, 0x908 | 0x90A | 0x922) && attempt < 12 {
-                attempt += 1;
-                continue;
-            }
-            if rc != 0 {
-                return Err(Error::Tpm(crate::TpmRc(rc)));
-            }
-            if size != resp.len() || tag != st::SESSIONS {
-                return Err(Error::Protocol(alloc::string::String::from(
-                    "malformed two-session response header",
-                )));
-            }
-            let param_size = r.u32()? as usize;
-            return Ok(r.take(param_size)?.to_vec());
-        }
+        privacy: Handle,
+        sign_key: Handle,
+        sign_key_name: &[u8],
+        qualifying_data: &[u8],
+        scheme: &SigScheme,
+        auth: &mut Auth<'_>,
+    ) -> Result<AttestResult> {
+        let mut p = Vec::new();
+        data_2b(qualifying_data, &mut p)?;
+        scheme.marshal(&mut p);
+        let privacy_name = permanent_name(privacy);
+        let resp = self.run(
+            code,
+            &[privacy, sign_key],
+            &[&privacy_name, sign_key_name],
+            &p,
+            auth,
+            0,
+        )?;
+        AttestResult::read(&resp.params)
     }
+}
+
+/// Two password authorizations, for the first two command handles.
+fn two_passwords<'a>(first: &'a [u8], second: &'a [u8]) -> Auth<'a> {
+    Auth::Multi(vec![
+        AuthEntry::Password(first),
+        AuthEntry::Password(second),
+    ])
 }
