@@ -37,6 +37,12 @@ pub mod st {
     pub const ATTEST_NV_DIGEST: u16 = 0x801C;
     /// `TPM_ST_VERIFIED` — a `VerifySignature` ticket.
     pub const VERIFIED: u16 = 0x8022;
+
+    // --- policy tickets (Part 2, §6.9, §10.7.5) ---
+    /// `TPM_ST_AUTH_SECRET` — a `TPMT_TK_AUTH` from `TPM2_PolicySecret`.
+    pub const AUTH_SECRET: u16 = 0x8023;
+    /// `TPM_ST_AUTH_SIGNED` — a `TPMT_TK_AUTH` from `TPM2_PolicySigned`.
+    pub const AUTH_SIGNED: u16 = 0x8025;
 }
 
 /// `TPM_SU` — startup / shutdown types.
@@ -94,6 +100,14 @@ pub mod cc {
     pub const POLICY_PASSWORD: u32 = 0x0000_018C;
     /// `TPM2_PolicyNvWritten`.
     pub const POLICY_NV_WRITTEN: u32 = 0x0000_018F;
+    /// `TPM2_PolicyCounterTimer`.
+    pub const POLICY_COUNTER_TIMER: u32 = 0x0000_016D;
+    /// `TPM2_PolicyTicket`.
+    pub const POLICY_TICKET: u32 = 0x0000_0172;
+    /// `TPM2_PolicyTemplate`.
+    pub const POLICY_TEMPLATE: u32 = 0x0000_0190;
+    /// `TPM2_PolicyAuthorizeNV`.
+    pub const POLICY_AUTHORIZE_NV: u32 = 0x0000_0192;
     // ----- end of policy commands ------------------------------------------
 
     /// `TPM2_Startup`.
@@ -243,6 +257,11 @@ pub mod cc {
     /// `TPM2_EventSequenceComplete`.
     pub const EVENT_SEQUENCE_COMPLETE: u32 = 0x0000_0185;
     // --- end multi-authorization attestation & audit ---
+    // --- dictionary-attack functions (Part 3, §25) ---
+    /// `TPM2_DictionaryAttackLockReset`.
+    pub const DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x0000_0139;
+    /// `TPM2_DictionaryAttackParameters`.
+    pub const DICTIONARY_ATTACK_PARAMETERS: u32 = 0x0000_013A;
 }
 
 /// `TPM_CAP` — capability groups for `TPM2_GetCapability`.

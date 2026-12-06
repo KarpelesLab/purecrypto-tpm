@@ -21,6 +21,7 @@ pub mod attest;
 pub mod context;
 pub mod credential;
 pub mod crypto_ops;
+pub mod dictionary_attack;
 pub mod duplication;
 pub mod hierarchy;
 pub mod misc;

@@ -41,6 +41,10 @@
 //! | `PolicyNvWritten(yes)` | `H(d ‖ CC ‖ yes)` |
 //! | `PolicyDuplicationSelect(obj, parent, incl)` | `H(d ‖ CC ‖ [obj ‖] parent ‖ incl)` |
 //! | `PolicyPhysicalPresence` | `H(d ‖ CC)` |
+//! | `PolicyTicket(ticket, name, ref)` | as the `PolicySigned` / `PolicySecret` that issued the ticket |
+//! | `PolicyCounterTimer(operandB, offset, op)` | `H(d ‖ CC ‖ H(operandB ‖ offset ‖ op))` |
+//! | `PolicyTemplate(templateHash)` | `H(d ‖ CC ‖ templateHash)` |
+//! | `PolicyAuthorizeNV(nvName)` | `H(0…0 ‖ CC ‖ nvName)` |
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -48,8 +52,8 @@ use alloc::vec::Vec;
 use crate::crypto;
 use crate::error::{Error, Result};
 use crate::marshal::Marshal;
-use crate::types::constants::{Alg, cc};
-use crate::types::structures::PcrSelectionList;
+use crate::types::constants::{Alg, cc, st};
+use crate::types::structures::{PcrSelectionList, Public};
 
 /// The comparison `TPM2_PolicyNV` applies between the NV index contents
 /// (operand A) and `operandB` (`TPM_EO`, Part 2, §6.8).
@@ -313,6 +317,68 @@ impl PolicyBuilder {
         self.digest.iter_mut().for_each(|b| *b = 0);
         self.update(cc::POLICY_AUTHORIZE, key_name, policy_ref)
     }
+
+    /// `TPM2_PolicyTicket` (Part 3, §23.5): the digest is extended exactly
+    /// as by the assertion that issued the ticket, chosen by its tag:
+    /// [`st::AUTH_SIGNED`] ([`signed`](Self::signed)) or
+    /// [`st::AUTH_SECRET`] ([`secret`](Self::secret)). `auth_name` is the
+    /// Name of the signing key or of the entity whose secret was proved.
+    ///
+    /// Fails with [`Error::Usage`] for any other tag.
+    pub fn ticket(self, ticket_tag: u16, auth_name: &[u8], policy_ref: &[u8]) -> Result<Self> {
+        match ticket_tag {
+            st::AUTH_SIGNED => Ok(self.signed(auth_name, policy_ref)),
+            st::AUTH_SECRET => Ok(self.secret(auth_name, policy_ref)),
+            _ => Err(Error::Usage("not a TPMT_TK_AUTH tag")),
+        }
+    }
+
+    /// `TPM2_PolicyCounterTimer` (Part 3, §23.10): the TPM's
+    /// `TPMS_TIME_INFO`, read at byte `offset`, must compare to `operand_b`
+    /// under `op`.
+    pub fn counter_timer(self, operand_b: &[u8], offset: u16, op: NvOp) -> Self {
+        let args = self.h(&[operand_b, &offset.to_be_bytes(), &op.raw().to_be_bytes()]);
+        self.extend(cc::POLICY_COUNTER_TIMER, &[&args])
+    }
+
+    /// `TPM2_PolicyTemplate` (Part 3, §23.21): only the creation of an object
+    /// whose template hashes to `template_hash` (see [`template_hash`]) may
+    /// be authorized.
+    pub fn template(self, template_hash: &[u8]) -> Self {
+        self.extend(cc::POLICY_TEMPLATE, &[template_hash])
+    }
+
+    /// `TPM2_PolicyAuthorizeNV` (Part 3, §23.22): any policy whose digest is
+    /// stored in the NV index Named `nv_name` (the Name of the *written*
+    /// index). The digest is reset first, as for
+    /// [`authorize`](Self::authorize).
+    pub fn authorize_nv(mut self, nv_name: &[u8]) -> Self {
+        self.digest.iter_mut().for_each(|b| *b = 0);
+        self.extend(cc::POLICY_AUTHORIZE_NV, &[nv_name])
+    }
+}
+
+/// The `templateHash` of [`PolicyBuilder::template`] /
+/// [`Tpm::policy_template`](crate::Tpm::policy_template) for creating objects
+/// from `template`: the policy hash `alg` of the marshalled `TPMT_PUBLIC`
+/// (the contents of the creation command's `inPublic`, Part 3, §23.21).
+pub fn template_hash(alg: Alg, template: &Public) -> Result<Vec<u8>> {
+    crypto::hash(alg, &template.to_bytes())
+}
+
+/// The contents to write to the NV index of [`PolicyBuilder::authorize_nv`]
+/// to approve `policy`: a `TPMT_HA`, the policy hash algorithm `alg`
+/// followed by the digest (Part 3, §23.22).
+///
+/// Fails with [`Error::Usage`] if `policy` is not a digest of `alg`.
+pub fn authorize_nv_contents(alg: Alg, policy: &[u8]) -> Result<Vec<u8>> {
+    if policy.len() != crypto::digest_size(alg)? {
+        return Err(Error::Usage("policy digest size does not match its hash"));
+    }
+    let mut out = Vec::with_capacity(2 + policy.len());
+    alg.marshal(&mut out);
+    out.extend_from_slice(policy);
+    Ok(out)
 }
 
 /// `aHash = H(approvedPolicy || policyRef)`: the digest the authorizing key
@@ -411,6 +477,41 @@ mod tests {
             .unwrap()
             .pcr_digest(&sel, &pd);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ticket_follows_its_tag() {
+        let p = PolicyBuilder::new(Alg::SHA256).unwrap();
+        let name = [0x00, 0x0B, 1, 2, 3];
+        assert_eq!(
+            p.clone().ticket(st::AUTH_SIGNED, &name, b"r").unwrap(),
+            p.clone().signed(&name, b"r")
+        );
+        assert_eq!(
+            p.clone().ticket(st::AUTH_SECRET, &name, b"r").unwrap(),
+            p.clone().secret(&name, b"r")
+        );
+        assert!(p.ticket(st::VERIFIED, &name, b"r").is_err());
+    }
+
+    #[test]
+    fn authorize_nv_resets_and_contents() {
+        let name = [0x00, 0x0B, 9, 9];
+        let a = PolicyBuilder::new(Alg::SHA256)
+            .unwrap()
+            .auth_value()
+            .authorize_nv(&name);
+        let b = PolicyBuilder::new(Alg::SHA256).unwrap().authorize_nv(&name);
+        assert_eq!(a, b);
+        let cc_be = cc::POLICY_AUTHORIZE_NV.to_be_bytes();
+        let zero = [0u8; 32];
+        let expect = crypto::hash_parts(Alg::SHA256, &[&zero, &cc_be, &name]).unwrap();
+        assert_eq!(a.digest(), &expect[..]);
+
+        let c = authorize_nv_contents(Alg::SHA256, &zero).unwrap();
+        assert_eq!(&c[..2], &[0x00, 0x0B]);
+        assert_eq!(c.len(), 34);
+        assert!(authorize_nv_contents(Alg::SHA256, &zero[..20]).is_err());
     }
 
     #[test]

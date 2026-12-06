@@ -11,29 +11,46 @@
 //!
 //! The policy session appears here in the *handle area*, not in the
 //! authorization area: these commands need no authorization of it. Only
-//! [`Tpm::policy_secret`] and [`Tpm::policy_nv`] take an [`Auth`], which
-//! authorizes their `authHandle`.
+//! [`Tpm::policy_secret`], [`Tpm::policy_nv`] and
+//! [`Tpm::policy_authorize_nv`] take an [`Auth`], which authorizes their
+//! `authHandle`.
 //!
 //! The host-side [`PolicyBuilder`](crate::policy::PolicyBuilder) computes
 //! the same digests without a TPM.
+//!
+//! # Signed and delegated policies
+//!
+//! * [`Tpm::policy_signed`] checks a [`Signature`] over
+//!   [`policy_signed_ahash`](crate::policy::policy_signed_ahash) now. With a
+//!   negative expiration it also returns an [`AuthTicket`] that
+//!   [`Tpm::policy_ticket`] can replay in later sessions (until it expires)
+//!   without a new signature; [`Tpm::policy_secret`] does the same for a
+//!   secret.
+//! * [`Tpm::policy_authorize`] replaces an *approved* policy digest by one
+//!   that only names the approving key: sign
+//!   [`authorize_ahash`](crate::policy::authorize_ahash) (host-side, or
+//!   with a TPM key and [`Tpm::sign`]), have the TPM check that signature
+//!   with [`Tpm::verify_signature`] (the key loaded with
+//!   [`Tpm::load_external`] in a real hierarchy, not `TPM_RH_NULL`, or as an
+//!   ordinary TPM key), and pass the resulting `TPMT_TK_VERIFIED` ticket.
+//! * [`Tpm::policy_authorize_nv`] does the same with the approved digest
+//!   stored in an NV index instead of signed.
 
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
-use crate::marshal::{Marshal, Reader, marshal_tpm2b};
+use crate::marshal::{Marshal, Reader, Unmarshal, marshal_tpm2b};
 use crate::policy::{NvOp, check_or_branches};
 use crate::session::{PolicyAuth, Session, permanent_name};
 use crate::tpm::{Auth, Tpm};
 use crate::transport::Transport;
-use crate::types::constants::{cc, rh};
+use crate::types::constants::{cc, rh, st};
 use crate::types::handles::Handle;
 use crate::types::nv::NvIndex;
+use crate::types::signature::{Signature, Ticket};
 use crate::types::structures::{Buffer, PcrSelectionList};
 
 use super::nv::NvAuthHandle;
-
-/// `TPM_ST_VERIFIED`: the tag of a `TPMT_TK_VERIFIED` ticket.
-const ST_VERIFIED: u16 = 0x8022;
 
 /// The optional arguments of [`Tpm::policy_secret`] and
 /// [`Tpm::policy_signed`] (Part 3, §23.3–23.4). The default — no nonce, no
@@ -100,28 +117,65 @@ impl<'a> PolicyAuthArgs<'a> {
     }
 }
 
-/// The outputs of [`Tpm::policy_secret`] / [`Tpm::policy_signed`]: an
-/// implementation-specific `timeout` and a `TPMT_TK_AUTH` ticket, both empty
-/// (a null ticket) unless a negative expiration was requested.
+/// The outputs of [`Tpm::policy_secret`] / [`Tpm::policy_signed`] (Part 3,
+/// §23.3–23.4): an implementation-specific `timeout` and a `TPMT_TK_AUTH`
+/// ticket.
+///
+/// Both are empty (a null ticket, see [`AuthTicket::is_null`]) unless a
+/// negative `expiration` was requested from a real (non-trial) policy
+/// session. A real ticket lets [`Tpm::policy_ticket`] repeat the assertion
+/// in another session, until `timeout` passes, without the secret or a new
+/// signature. A ticket requested without `nonceTPM` also expires at the next
+/// TPM reset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct PolicyTicket {
-    /// `timeout` (`TPM2B_TIMEOUT` contents).
+pub struct AuthTicket {
+    /// `timeout` (`TPM2B_TIMEOUT` contents): opaque to the caller, handed
+    /// back to [`Tpm::policy_ticket`] verbatim.
     pub timeout: Buffer,
-    /// The marshalled `TPMT_TK_AUTH` (tag, hierarchy, digest), verbatim.
-    pub ticket: Buffer,
+    /// The `TPMT_TK_AUTH` (Part 2, §10.7.5): tag [`st::AUTH_SIGNED`] or
+    /// [`st::AUTH_SECRET`], the hierarchy of the authorizing entity, and the
+    /// ticket HMAC.
+    pub ticket: Ticket,
 }
 
-impl PolicyTicket {
+impl AuthTicket {
+    /// Wraps a `timeout` / ticket pair received from elsewhere (e.g. stored
+    /// by an earlier process). Fails with [`Error::Usage`] unless the
+    /// ticket's tag is [`st::AUTH_SIGNED`] or [`st::AUTH_SECRET`].
+    pub fn new(timeout: Buffer, ticket: Ticket) -> Result<Self> {
+        if !matches!(ticket.tag, st::AUTH_SIGNED | st::AUTH_SECRET) {
+            return Err(Error::Usage("not a TPMT_TK_AUTH ticket"));
+        }
+        Ok(AuthTicket { timeout, ticket })
+    }
+
+    /// Whether the TPM returned no ticket (`TPM_RH_NULL` hierarchy, empty
+    /// HMAC): `expiration` was not negative, or the session was a trial
+    /// session.
+    pub fn is_null(&self) -> bool {
+        self.ticket.is_null()
+    }
+
+    /// Parses `TPM2B_TIMEOUT timeout || TPMT_TK_AUTH policyTicket`.
     fn parse(params: &[u8]) -> Result<Self> {
         let mut r = Reader::new(params);
         let timeout = Buffer(r.tpm2b()?.to_vec());
-        let start = r.pos();
-        let _tag = r.u16()?;
-        let _hierarchy = r.u32()?;
-        let _digest = r.tpm2b()?;
-        let ticket = Buffer(params[start..r.pos()].to_vec());
-        Ok(PolicyTicket { timeout, ticket })
+        let tag = r.u16()?;
+        if !matches!(tag, st::AUTH_SIGNED | st::AUTH_SECRET) {
+            return Err(Error::Malformed("unexpected TPMT_TK_AUTH tag"));
+        }
+        let hierarchy = Handle::unmarshal(&mut r)?;
+        let digest = Buffer::unmarshal(&mut r)?;
+        r.expect_end()?;
+        Ok(AuthTicket {
+            timeout,
+            ticket: Ticket {
+                tag,
+                hierarchy,
+                digest,
+            },
+        })
     }
 }
 
@@ -179,6 +233,9 @@ impl<T: Transport> Tpm<T> {
     /// hierarchy). `auth` authorizes `auth_handle` as usual (a password or
     /// an HMAC session — or another policy session); the policy session
     /// itself is only named in the handle area.
+    ///
+    /// With `args.expiration < 0` a real session returns an [`AuthTicket`]
+    /// for [`policy_ticket`](Tpm::policy_ticket).
     pub fn policy_secret(
         &mut self,
         session: &mut Session,
@@ -186,7 +243,7 @@ impl<T: Transport> Tpm<T> {
         auth_name: &[u8],
         args: &PolicyAuthArgs<'_>,
         auth: &mut Auth<'_>,
-    ) -> Result<PolicyTicket> {
+    ) -> Result<AuthTicket> {
         check_policy(session)?;
         let mut p = Vec::new();
         args.marshal(session, &mut p)?;
@@ -199,29 +256,35 @@ impl<T: Transport> Tpm<T> {
             auth,
             0,
         )?;
-        PolicyTicket::parse(&resp.params)
+        AuthTicket::parse(&resp.params)
     }
 
     /// `TPM2_PolicySigned` (Part 3, §23.3): assert an authorization signed
     /// by the loaded key `auth_object` (Name `auth_object_name`; e.g. a
     /// public key loaded with [`Tpm::load_external`]).
     ///
-    /// `signature` is the marshalled `TPMT_SIGNATURE` over
+    /// `signature` is over
     /// [`policy_signed_ahash`](crate::policy::policy_signed_ahash) of the
     /// same `args` (with the session's `nonceTPM` if
-    /// `args.include_nonce_tpm`). A trial session does not check it.
+    /// `args.include_nonce_tpm`), hashed with the signature's own digest. A
+    /// trial session does not check it.
+    ///
+    /// With `args.expiration < 0` a real session returns an [`AuthTicket`]
+    /// for [`policy_ticket`](Tpm::policy_ticket). Its hierarchy is the
+    /// `auth_object`'s, so load an external key in a real hierarchy if the
+    /// ticket must survive a TPM reset.
     pub fn policy_signed(
         &mut self,
         session: &mut Session,
         auth_object: Handle,
         auth_object_name: &[u8],
         args: &PolicyAuthArgs<'_>,
-        signature: &[u8],
-    ) -> Result<PolicyTicket> {
+        signature: &Signature,
+    ) -> Result<AuthTicket> {
         check_policy(session)?;
         let mut p = Vec::new();
         args.marshal(session, &mut p)?;
-        p.extend_from_slice(signature); // auth
+        signature.marshal(&mut p); // auth
         let sname = permanent_name(session.handle);
         let resp = self.run(
             cc::POLICY_SIGNED,
@@ -231,7 +294,7 @@ impl<T: Transport> Tpm<T> {
             &mut Auth::None,
             0,
         )?;
-        PolicyTicket::parse(&resp.params)
+        AuthTicket::parse(&resp.params)
     }
 
     /// `TPM2_PolicyAuthValue` (Part 3, §23.17): the authorization must also
@@ -361,11 +424,16 @@ impl<T: Transport> Tpm<T> {
 
     /// `TPM2_PolicyAuthorize` (Part 3, §23.16): if the current digest is
     /// `approved_policy` and `check_ticket` proves that the key Named
-    /// `key_sign` signed `H(approvedPolicy || policyRef)` (a
-    /// `TPMT_TK_VERIFIED` from `TPM2_VerifySignature`, marshalled), replace
-    /// the digest by `PolicyAuthorize(key_sign, policy_ref)`.
+    /// `key_sign` signed
+    /// [`authorize_ahash`](crate::policy::authorize_ahash)`(approved_policy,
+    /// policy_ref)` (hashed with `key_sign`'s Name algorithm), replace the
+    /// digest by `PolicyAuthorize(key_sign, policy_ref)`.
     ///
-    /// `check_ticket = None` sends a null ticket, which only a trial session
+    /// `check_ticket` is the `TPMT_TK_VERIFIED` that
+    /// [`verify_signature`](Tpm::verify_signature) returned for that
+    /// signature. The key must not be in `TPM_RH_NULL` (load an external key
+    /// under [`rh::OWNER`], for example): the TPM issues only null tickets
+    /// there. `None` sends a null ticket, which only a trial session
     /// accepts.
     pub fn policy_authorize(
         &mut self,
@@ -373,21 +441,126 @@ impl<T: Transport> Tpm<T> {
         approved_policy: &[u8],
         policy_ref: &[u8],
         key_sign: &[u8],
-        check_ticket: Option<&[u8]>,
+        check_ticket: Option<&Ticket>,
     ) -> Result<()> {
         let mut p = Vec::new();
-        marshal_tpm2b(approved_policy, &mut p)?;
-        marshal_tpm2b(policy_ref, &mut p)?;
-        marshal_tpm2b(key_sign, &mut p)?;
+        marshal_tpm2b(approved_policy, &mut p)?; // approvedPolicy
+        marshal_tpm2b(policy_ref, &mut p)?; // policyRef
+        marshal_tpm2b(key_sign, &mut p)?; // keySign
         match check_ticket {
-            Some(t) => p.extend_from_slice(t),
-            None => {
-                ST_VERIFIED.marshal(&mut p);
-                rh::NULL.marshal(&mut p);
-                marshal_tpm2b(&[], &mut p)?;
+            Some(t) if t.tag != st::VERIFIED => {
+                return Err(Error::Usage("PolicyAuthorize needs a TPMT_TK_VERIFIED"));
             }
+            Some(t) => t.marshal(&mut p),
+            None => Ticket {
+                tag: st::VERIFIED,
+                hierarchy: Handle(rh::NULL),
+                digest: Buffer::empty(),
+            }
+            .marshal(&mut p),
         }
         self.policy_run(cc::POLICY_AUTHORIZE, session, &p)?;
+        Ok(())
+    }
+
+    /// `TPM2_PolicyTicket` (Part 3, §23.5): repeat a
+    /// [`policy_signed`](Tpm::policy_signed) or
+    /// [`policy_secret`](Tpm::policy_secret) assertion with the
+    /// [`AuthTicket`] it returned, without the signature or secret.
+    ///
+    /// `cp_hash_a` and `policy_ref` must be those of the original assertion
+    /// and `auth_name` the Name of its authorizing entity (the signing key,
+    /// or the entity whose secret was proved). The digest is extended
+    /// exactly as by the original command. Fails with `TPM_RC_EXPIRED` once
+    /// the ticket's timeout has passed.
+    pub fn policy_ticket(
+        &mut self,
+        session: &mut Session,
+        ticket: &AuthTicket,
+        cp_hash_a: &[u8],
+        policy_ref: &[u8],
+        auth_name: &[u8],
+    ) -> Result<()> {
+        let mut p = Vec::new();
+        marshal_tpm2b(ticket.timeout.as_slice(), &mut p)?; // timeout
+        marshal_tpm2b(cp_hash_a, &mut p)?; // cpHashA
+        marshal_tpm2b(policy_ref, &mut p)?; // policyRef
+        marshal_tpm2b(auth_name, &mut p)?; // authName
+        ticket.ticket.marshal(&mut p); // ticket
+        self.policy_run(cc::POLICY_TICKET, session, &p)?;
+        Ok(())
+    }
+
+    /// `TPM2_PolicyCounterTimer` (Part 3, §23.10): the TPM's
+    /// `TPMS_TIME_INFO` (`time`, then `TPMS_CLOCK_INFO`: `clock`,
+    /// `resetCount`, `restartCount`, `safe`; all big-endian), read at byte
+    /// `offset`, must compare to `operand_b` under `op`. A real session
+    /// checks it now; the comparison is over `operand_b.len()` bytes.
+    pub fn policy_counter_timer(
+        &mut self,
+        session: &mut Session,
+        operand_b: &[u8],
+        offset: u16,
+        op: NvOp,
+    ) -> Result<()> {
+        let mut p = Vec::new();
+        marshal_tpm2b(operand_b, &mut p)?; // operandB
+        offset.marshal(&mut p); // offset
+        op.raw().marshal(&mut p); // operation
+        self.policy_run(cc::POLICY_COUNTER_TIMER, session, &p)?;
+        Ok(())
+    }
+
+    /// `TPM2_PolicyTemplate` (Part 3, §23.21): the session may only
+    /// authorize `TPM2_Create`, `TPM2_CreatePrimary` or `TPM2_CreateLoaded`
+    /// of an object whose template hashes to `template_hash` (see
+    /// [`template_hash`](crate::policy::template_hash)).
+    pub fn policy_template(&mut self, session: &mut Session, template_hash: &[u8]) -> Result<()> {
+        let mut p = Vec::new();
+        marshal_tpm2b(template_hash, &mut p)?; // templateHash
+        self.policy_run(cc::POLICY_TEMPLATE, session, &p)?;
+        Ok(())
+    }
+
+    /// `TPM2_PolicyPhysicalPresence` (Part 3, §23.12): the authorized
+    /// command must be accompanied by physical presence (a
+    /// platform-specific signal).
+    pub fn policy_physical_presence(&mut self, session: &mut Session) -> Result<()> {
+        self.policy_run(cc::POLICY_PHYSICAL_PRESENCE, session, &[])?;
+        Ok(())
+    }
+
+    /// `TPM2_PolicyAuthorizeNV` (Part 3, §23.22): if NV `index` holds a
+    /// `TPMT_HA` (hash algorithm, then digest) equal to the session's
+    /// current digest, replace the digest by
+    /// `PolicyAuthorizeNV(index Name)`.
+    ///
+    /// The index must be an ordinary, written index; its Name (which
+    /// includes `TPMA_NV_WRITTEN`) is the one the entity's `authPolicy` was
+    /// built from. `auth_handle` and `auth` authorize reading the index, as
+    /// for [`Tpm::nv_read`].
+    pub fn policy_authorize_nv(
+        &mut self,
+        session: &mut Session,
+        auth_handle: NvAuthHandle,
+        index: &NvIndex,
+        auth: &mut Auth<'_>,
+    ) -> Result<()> {
+        check_policy(session)?;
+        let ah = auth_handle.handle(index);
+        let ah_name = match auth_handle {
+            NvAuthHandle::Index => index.name().to_vec(),
+            _ => permanent_name(ah),
+        };
+        let sname = permanent_name(session.handle);
+        self.run(
+            cc::POLICY_AUTHORIZE_NV,
+            &[ah, index.handle(), session.handle],
+            &[&ah_name, index.name(), &sname],
+            &[],
+            auth,
+            0,
+        )?;
         Ok(())
     }
 
