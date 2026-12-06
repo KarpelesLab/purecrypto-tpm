@@ -67,6 +67,34 @@ pub mod cc {
     pub const UNSEAL: u32 = 0x0000_015E;
     /// `TPM2_FlushContext`.
     pub const FLUSH_CONTEXT: u32 = 0x0000_0165;
+
+    // --- NV storage (Part 3, §31) ---
+    /// `TPM2_NV_UndefineSpaceSpecial`.
+    pub const NV_UNDEFINE_SPACE_SPECIAL: u32 = 0x0000_011F;
+    /// `TPM2_NV_UndefineSpace`.
+    pub const NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
+    /// `TPM2_NV_DefineSpace`.
+    pub const NV_DEFINE_SPACE: u32 = 0x0000_012A;
+    /// `TPM2_NV_GlobalWriteLock`.
+    pub const NV_GLOBAL_WRITE_LOCK: u32 = 0x0000_0132;
+    /// `TPM2_NV_Increment`.
+    pub const NV_INCREMENT: u32 = 0x0000_0134;
+    /// `TPM2_NV_SetBits`.
+    pub const NV_SET_BITS: u32 = 0x0000_0135;
+    /// `TPM2_NV_Extend`.
+    pub const NV_EXTEND: u32 = 0x0000_0136;
+    /// `TPM2_NV_Write`.
+    pub const NV_WRITE: u32 = 0x0000_0137;
+    /// `TPM2_NV_WriteLock`.
+    pub const NV_WRITE_LOCK: u32 = 0x0000_0138;
+    /// `TPM2_NV_ChangeAuth`.
+    pub const NV_CHANGE_AUTH: u32 = 0x0000_013B;
+    /// `TPM2_NV_Read`.
+    pub const NV_READ: u32 = 0x0000_014E;
+    /// `TPM2_NV_ReadLock`.
+    pub const NV_READ_LOCK: u32 = 0x0000_014F;
+    /// `TPM2_NV_ReadPublic`.
+    pub const NV_READ_PUBLIC: u32 = 0x0000_0169;
 }
 
 /// `TPM_CAP` — capability groups for `TPM2_GetCapability`.
@@ -93,6 +121,14 @@ pub mod pt {
     pub const VENDOR_STRING_1: u32 = FIXED + 6;
     /// Firmware version, high word (`TPM_PT_FIRMWARE_VERSION_1`).
     pub const FIRMWARE_VERSION_1: u32 = FIXED + 11;
+
+    // --- NV storage ---
+    /// `TPM_PT_NV_INDEX_MAX` — the largest `dataSize` an NV index may have.
+    pub const NV_INDEX_MAX: u32 = FIXED + 23;
+    /// `TPM_PT_NV_BUFFER_MAX` — the largest `TPM2B_MAX_NV_BUFFER` the TPM
+    /// accepts or returns, i.e. the most data one `TPM2_NV_Read` /
+    /// `TPM2_NV_Write` moves.
+    pub const NV_BUFFER_MAX: u32 = FIXED + 44;
 }
 
 /// Reserved handles (`TPM_RH_*`) and the password-authorization pseudo-session.

@@ -11,6 +11,7 @@
 pub mod attributes;
 pub mod constants;
 pub mod handles;
+pub mod nv;
 pub mod structures;
 
 pub use attributes::{ObjectAttributes, SessionAttributes};
