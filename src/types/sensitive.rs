@@ -166,6 +166,8 @@ impl Sensitive {
     }
 }
 
+impl crate::marshal::Sealed for Sensitive {}
+
 impl Marshal for Sensitive {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.object_type().marshal(out);

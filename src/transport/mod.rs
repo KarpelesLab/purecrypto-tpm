@@ -30,11 +30,19 @@
     doc = "[`SimulatorTransport`]: https://docs.rs/purecrypto-tpm/latest/purecrypto_tpm/transport/struct.SimulatorTransport.html"
 )]
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::error::Result;
 
 /// A channel that carries one TPM command and returns its one response.
+///
+/// Implement it to drive a TPM over any other link (SPI, I2C, a vendor
+/// driver, a test double). The trait is open on purpose: any method added
+/// in a later release will come with a default implementation, so existing
+/// implementations keep compiling. It is implemented for `&mut T` and
+/// `Box<T>` (including `Box<dyn Transport>`) for any `T: Transport`; those
+/// impls forward every method.
 pub trait Transport {
     /// Sends a complete, marshalled TPM command and returns the complete
     /// response bytes (header included). Implementations must deliver exactly
@@ -45,6 +53,14 @@ pub trait Transport {
 /// `Transport` is implemented for `&mut T` so a borrowed transport can be used
 /// without giving up ownership.
 impl<T: Transport + ?Sized> Transport for &mut T {
+    fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>> {
+        (**self).transmit(command)
+    }
+}
+
+/// `Transport` is implemented for `Box<T>`, so a `Box<dyn Transport>` can pick
+/// the backend at run time.
+impl<T: Transport + ?Sized> Transport for Box<T> {
     fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>> {
         (**self).transmit(command)
     }

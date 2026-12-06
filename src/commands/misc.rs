@@ -69,6 +69,8 @@ pub struct ClockInfo {
     pub safe: bool,
 }
 
+impl crate::marshal::Sealed for ClockInfo {}
+
 impl Unmarshal for ClockInfo {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
         Ok(ClockInfo {
@@ -90,6 +92,8 @@ pub struct TimeInfo {
     pub clock_info: ClockInfo,
 }
 
+impl crate::marshal::Sealed for TimeInfo {}
+
 impl Unmarshal for TimeInfo {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
         Ok(TimeInfo {
@@ -109,6 +113,8 @@ pub struct TestResult {
     /// running, or `TPM_RC_FAILURE`/`TPM_RC_NEEDS_TEST`.
     pub test_result: TpmRc,
 }
+
+impl crate::marshal::Sealed for TestResult {}
 
 impl Unmarshal for TestResult {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
@@ -133,6 +139,8 @@ pub struct HashcheckTicket {
     pub digest: Buffer,
 }
 
+impl crate::marshal::Sealed for HashcheckTicket {}
+
 impl Unmarshal for HashcheckTicket {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
         Ok(HashcheckTicket {
@@ -153,6 +161,8 @@ pub struct HashResult {
     /// `TPM_RH_NULL`).
     pub validation: HashcheckTicket,
 }
+
+impl crate::marshal::Sealed for HashResult {}
 
 impl Unmarshal for HashResult {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {

@@ -61,6 +61,8 @@ impl From<u32> for Handle {
     }
 }
 
+impl crate::marshal::Sealed for Handle {}
+
 impl Marshal for Handle {
     #[inline]
     fn marshal(&self, out: &mut Vec<u8>) {

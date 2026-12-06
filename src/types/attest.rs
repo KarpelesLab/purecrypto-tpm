@@ -53,6 +53,8 @@ pub struct ClockInfo {
     pub safe: bool,
 }
 
+impl crate::marshal::Sealed for ClockInfo {}
+
 impl Marshal for ClockInfo {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.clock.marshal(out);
@@ -249,6 +251,8 @@ impl Attested {
     }
 }
 
+impl crate::marshal::Sealed for Attested {}
+
 impl Marshal for Attested {
     fn marshal(&self, out: &mut Vec<u8>) {
         match self {
@@ -343,6 +347,8 @@ impl Attest {
         }
     }
 }
+
+impl crate::marshal::Sealed for Attest {}
 
 impl Marshal for Attest {
     fn marshal(&self, out: &mut Vec<u8>) {

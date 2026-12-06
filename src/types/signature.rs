@@ -122,6 +122,8 @@ impl SigScheme {
     }
 }
 
+impl crate::marshal::Sealed for SigScheme {}
+
 impl Marshal for SigScheme {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.alg().marshal(out);
@@ -300,6 +302,8 @@ impl Signature {
     }
 }
 
+impl crate::marshal::Sealed for Signature {}
+
 impl Marshal for Signature {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.alg().marshal(out);
@@ -435,6 +439,8 @@ impl Ticket {
     }
 }
 
+impl crate::marshal::Sealed for Ticket {}
+
 impl Marshal for Ticket {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.tag.marshal(out);
@@ -506,6 +512,8 @@ impl EccPoint {
     }
 }
 
+impl crate::marshal::Sealed for EccPoint {}
+
 impl Marshal for EccPoint {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.x.marshal(out);
@@ -551,6 +559,8 @@ impl KeyExchangeScheme {
     }
 }
 
+impl crate::marshal::Sealed for KeyExchangeScheme {}
+
 impl Marshal for KeyExchangeScheme {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.alg().marshal(out);
@@ -588,6 +598,8 @@ pub enum RsaDecryptScheme {
         hash: Alg,
     },
 }
+
+impl crate::marshal::Sealed for RsaDecryptScheme {}
 
 impl Marshal for RsaDecryptScheme {
     fn marshal(&self, out: &mut Vec<u8>) {

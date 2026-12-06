@@ -64,6 +64,8 @@ pub struct AlgProperty {
     pub attributes: AlgorithmAttributes,
 }
 
+impl crate::marshal::Sealed for AlgProperty {}
+
 impl Unmarshal for AlgProperty {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
         Ok(AlgProperty {
@@ -121,6 +123,8 @@ impl fmt::Debug for CommandAttributes {
     }
 }
 
+impl crate::marshal::Sealed for CommandAttributes {}
+
 impl Unmarshal for CommandAttributes {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
         Ok(CommandAttributes(r.u32()?))
@@ -136,6 +140,8 @@ pub struct TaggedProperty {
     /// Its value.
     pub value: u32,
 }
+
+impl crate::marshal::Sealed for TaggedProperty {}
 
 impl Unmarshal for TaggedProperty {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
@@ -174,6 +180,8 @@ impl TaggedPcrSelect {
         })
     }
 }
+
+impl crate::marshal::Sealed for TaggedPcrSelect {}
 
 impl Unmarshal for TaggedPcrSelect {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
@@ -281,6 +289,8 @@ impl Capabilities {
 
 /// `TPMS_CAPABILITY_DATA`: the `TPM_CAP` selector followed by the union
 /// member. An unmodelled capability consumes the rest of the reader.
+impl crate::marshal::Sealed for Capabilities {}
+
 impl Unmarshal for Capabilities {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
         let capability = r.u32()?;
@@ -310,6 +320,8 @@ impl CapabilityPage {
         Ok(page)
     }
 }
+
+impl crate::marshal::Sealed for CapabilityPage {}
 
 impl Unmarshal for CapabilityPage {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {

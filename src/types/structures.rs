@@ -110,6 +110,8 @@ impl core::fmt::Debug for Buffer {
     }
 }
 
+impl crate::marshal::Sealed for Buffer {}
+
 impl Marshal for Buffer {
     fn marshal(&self, out: &mut Vec<u8>) {
         // A Buffer never exceeds 2^16-1 in practice; if it somehow did, emit a
@@ -186,6 +188,8 @@ impl SymDefObject {
         }
     }
 }
+
+impl crate::marshal::Sealed for SymDefObject {}
 
 impl Marshal for SymDefObject {
     fn marshal(&self, out: &mut Vec<u8>) {
@@ -347,6 +351,8 @@ impl AsymScheme {
     }
 }
 
+impl crate::marshal::Sealed for AsymScheme {}
+
 impl Marshal for AsymScheme {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.alg().marshal(out);
@@ -434,6 +440,8 @@ impl KeyedHashScheme {
     }
 }
 
+impl crate::marshal::Sealed for KeyedHashScheme {}
+
 impl Marshal for KeyedHashScheme {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.alg().marshal(out);
@@ -505,6 +513,8 @@ impl KdfScheme {
         }
     }
 }
+
+impl crate::marshal::Sealed for KdfScheme {}
 
 impl Marshal for KdfScheme {
     fn marshal(&self, out: &mut Vec<u8>) {
@@ -637,6 +647,8 @@ impl PublicParms {
     }
 }
 
+impl crate::marshal::Sealed for PublicParms {}
+
 impl Marshal for PublicParms {
     fn marshal(&self, out: &mut Vec<u8>) {
         match self {
@@ -730,6 +742,8 @@ impl PublicId {
     }
 }
 
+impl crate::marshal::Sealed for PublicId {}
+
 impl Marshal for PublicId {
     fn marshal(&self, out: &mut Vec<u8>) {
         match self {
@@ -800,6 +814,8 @@ pub struct Public {
     /// Unique/identity field (empty in most creation templates).
     pub unique: PublicId,
 }
+
+impl crate::marshal::Sealed for Public {}
 
 impl Marshal for Public {
     fn marshal(&self, out: &mut Vec<u8>) {
@@ -1316,6 +1332,8 @@ impl From<&Public> for Template {
     }
 }
 
+impl crate::marshal::Sealed for Template {}
+
 impl Marshal for Template {
     /// Emits the `TPM2B_TEMPLATE` (size-prefixed) form.
     fn marshal(&self, out: &mut Vec<u8>) {
@@ -1365,6 +1383,8 @@ impl Context {
         Ok(c)
     }
 }
+
+impl crate::marshal::Sealed for Context {}
 
 impl Marshal for Context {
     fn marshal(&self, out: &mut Vec<u8>) {
@@ -1445,6 +1465,8 @@ impl PcrSelection {
     }
 }
 
+impl crate::marshal::Sealed for PcrSelection {}
+
 impl Marshal for PcrSelection {
     fn marshal(&self, out: &mut Vec<u8>) {
         self.hash.marshal(out);
@@ -1465,6 +1487,8 @@ impl Unmarshal for PcrSelection {
 /// `TPML_PCR_SELECTION` — a counted list of [`PcrSelection`]s.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PcrSelectionList(pub Vec<PcrSelection>);
+
+impl crate::marshal::Sealed for PcrSelectionList {}
 
 impl Marshal for PcrSelectionList {
     fn marshal(&self, out: &mut Vec<u8>) {

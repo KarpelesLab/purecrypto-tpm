@@ -15,8 +15,20 @@ use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
 
+mod sealed {
+    /// Seals [`Marshal`](super::Marshal) and [`Unmarshal`](super::Unmarshal):
+    /// only this crate implements them, so methods can be added.
+    pub trait Sealed {}
+}
+
+pub(crate) use sealed::Sealed;
+
 /// A type that can be written in TPM canonical (big-endian) form.
-pub trait Marshal {
+///
+/// Sealed: implemented by this crate's TPM types (and `u8`..`u64`) only, so
+/// that methods can be added in a minor release. Use it as a bound, or call
+/// [`to_bytes`](Self::to_bytes), freely.
+pub trait Marshal: Sealed {
     /// Appends the canonical encoding of `self` to `out`.
     fn marshal(&self, out: &mut Vec<u8>);
 
@@ -29,7 +41,9 @@ pub trait Marshal {
 }
 
 /// A type that can be parsed from TPM canonical (big-endian) form.
-pub trait Unmarshal: Sized {
+///
+/// Sealed, like [`Marshal`].
+pub trait Unmarshal: Sized + Sealed {
     /// Reads one value from `r`, advancing it past the bytes consumed.
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self>;
 }
@@ -155,6 +169,7 @@ impl<'a> Reader<'a> {
 
 macro_rules! prim {
     ($($t:ty),*) => {$(
+        impl Sealed for $t {}
         impl Marshal for $t {
             #[inline]
             fn marshal(&self, out: &mut Vec<u8>) {

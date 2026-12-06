@@ -73,6 +73,8 @@ impl core::fmt::Debug for ObjectAttributes {
     }
 }
 
+impl crate::marshal::Sealed for ObjectAttributes {}
+
 impl Marshal for ObjectAttributes {
     #[inline]
     fn marshal(&self, out: &mut Vec<u8>) {
@@ -132,6 +134,8 @@ impl core::fmt::Debug for SessionAttributes {
         write!(f, "SessionAttributes(0x{:02x})", self.0)
     }
 }
+
+impl crate::marshal::Sealed for SessionAttributes {}
 
 impl Marshal for SessionAttributes {
     #[inline]

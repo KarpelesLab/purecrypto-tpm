@@ -225,6 +225,8 @@ impl core::fmt::Debug for NvAttributes {
     }
 }
 
+impl crate::marshal::Sealed for NvAttributes {}
+
 impl Marshal for NvAttributes {
     #[inline]
     fn marshal(&self, out: &mut Vec<u8>) {
@@ -334,6 +336,8 @@ impl NvPublic {
         Ok(public)
     }
 }
+
+impl crate::marshal::Sealed for NvPublic {}
 
 impl Marshal for NvPublic {
     /// Writes the `TPMS_NV_PUBLIC`. An `auth_policy` over 65535 bytes (never

@@ -186,6 +186,8 @@ impl SessionCipher {
     }
 }
 
+impl crate::marshal::Sealed for SessionCipher {}
+
 impl Marshal for SessionCipher {
     fn marshal(&self, out: &mut Vec<u8>) {
         match *self {

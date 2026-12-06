@@ -559,6 +559,8 @@ impl core::fmt::Debug for Alg {
     }
 }
 
+impl crate::marshal::Sealed for Alg {}
+
 impl Marshal for Alg {
     #[inline]
     fn marshal(&self, out: &mut Vec<u8>) {

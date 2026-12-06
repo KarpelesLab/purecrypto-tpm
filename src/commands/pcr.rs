@@ -210,6 +210,8 @@ pub struct PcrAllocateResult {
     pub size_available: u32,
 }
 
+impl crate::marshal::Sealed for PcrAllocateResult {}
+
 impl Unmarshal for PcrAllocateResult {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
         Ok(PcrAllocateResult {
@@ -233,6 +235,8 @@ pub struct TaggedDigest {
     /// The digest, exactly `alg`'s digest size.
     pub digest: Buffer,
 }
+
+impl crate::marshal::Sealed for TaggedDigest {}
 
 impl Unmarshal for TaggedDigest {
     /// Fails with [`Error::Malformed`] for a hash algorithm whose digest size
