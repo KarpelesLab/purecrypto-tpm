@@ -12,7 +12,9 @@ use purecrypto_tpm::Auth;
 use purecrypto_tpm::types::capability::{AlgorithmAttributes, Capabilities};
 use purecrypto_tpm::types::constants::{Alg, cap, cc, ht, pt, pt_pcr, rh};
 use purecrypto_tpm::types::handles::Handle;
-use purecrypto_tpm::types::structures::{PublicParms, SymDefObject, ecc_curve};
+use purecrypto_tpm::types::structures::{
+    AsymScheme, KdfScheme, PublicParms, SymDefObject, ecc_curve,
+};
 
 #[test]
 fn decoded_capabilities() {
@@ -142,9 +144,9 @@ fn clock_and_tests() {
         Alg::ECC,
         &PublicParms::Ecc {
             symmetric: SymDefObject::null(),
-            scheme: Alg::NULL,
+            scheme: AsymScheme::Null,
             curve: ecc_curve::NIST_P256,
-            kdf: Alg::NULL,
+            kdf: KdfScheme::Null,
         },
     )
     .expect("P-256 supported");
@@ -153,9 +155,9 @@ fn clock_and_tests() {
             Alg::ECC,
             &PublicParms::Ecc {
                 symmetric: SymDefObject::null(),
-                scheme: Alg::NULL,
+                scheme: AsymScheme::Null,
                 curve: 0x7777,
-                kdf: Alg::NULL,
+                kdf: KdfScheme::Null,
             },
         )
         .is_err(),
