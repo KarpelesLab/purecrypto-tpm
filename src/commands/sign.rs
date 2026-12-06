@@ -18,6 +18,7 @@
 
 use alloc::vec::Vec;
 
+use crate::command::Command;
 use crate::commands::pcr::{TaggedDigest, read_digest_values};
 use crate::error::{Error, Result};
 use crate::marshal::{Marshal, Reader, Unmarshal, marshal_tpm2b};
@@ -78,11 +79,10 @@ impl<T: Transport> Tpm<T> {
         validation: &Ticket,
         auth: &mut Auth<'_>,
     ) -> Result<Signature> {
-        let mut p = Vec::new();
-        tpm2b(digest, &mut p, "digest too long")?;
-        scheme.marshal(&mut p);
-        validation.marshal(&mut p);
-        let resp = self.run(cc::SIGN, &[key], &[key_name], &p, auth, 0)?;
+        // One marshalling path with `Command::sign`, whose cpHash a policy
+        // may have bound.
+        let cmd = Command::sign(key, key_name, digest, scheme, validation)?;
+        let resp = self.run_command(&cmd, auth, 0)?;
         let mut r = Reader::new(&resp.params);
         Signature::unmarshal(&mut r)
     }

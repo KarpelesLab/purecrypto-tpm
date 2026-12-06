@@ -315,7 +315,8 @@ impl Command {
         scheme: &SigScheme,
         validation: &Ticket,
     ) -> Result<Self> {
-        // Mirrors the marshalling in `commands::sign` (`Tpm::sign`).
+        // `Tpm::sign` sends exactly this. An ECDAA scheme carries its
+        // `TPM2_Commit` counter inside `inScheme`.
         let mut p = Vec::new();
         marshal_tpm2b(digest, &mut p).map_err(|_| Error::Usage("digest too long"))?; // digest
         scheme.marshal(&mut p); // inScheme
