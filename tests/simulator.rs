@@ -14,6 +14,7 @@
 //!   --flags not-need-init,startup-clear
 //! PURECRYPTO_TPM_SIM=127.0.0.1:2321 cargo test --test simulator
 //! ```
+#![cfg(feature = "simulator")]
 
 mod common;
 

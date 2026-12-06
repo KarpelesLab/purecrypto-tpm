@@ -4,6 +4,12 @@
 //! and calls [`connect`]. Tests skip themselves (pass with a notice) unless
 //! `PURECRYPTO_TPM_SIM` names the simulator's data socket, e.g.
 //! `127.0.0.1:2321`.
+//!
+//! [`SimulatorTransport`] needs the `simulator` feature, so every such test
+//! file starts with `#![cfg(feature = "simulator")]`: under
+//! `--no-default-features` it compiles to an empty test binary instead of
+//! failing to build. The feature is on by default, so a normal `cargo test`
+//! always builds and runs them.
 
 #![allow(dead_code)]
 

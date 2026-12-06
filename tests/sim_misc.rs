@@ -4,6 +4,7 @@
 //!
 //! Skipped unless `PURECRYPTO_TPM_SIM` names a simulator data socket; see
 //! `tests/common/mod.rs`.
+#![cfg(feature = "simulator")]
 
 mod common;
 

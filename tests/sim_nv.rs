@@ -4,6 +4,7 @@
 //! `tests/simulator.rs`). Each test uses its own owner-range index and
 //! deletes any leftover copy first, so the suite is re-runnable even after an
 //! earlier run failed midway.
+#![cfg(feature = "simulator")]
 
 mod common;
 

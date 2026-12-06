@@ -6,6 +6,7 @@
 //! Skipped unless `PURECRYPTO_TPM_SIM` names the simulator's data socket (see
 //! `tests/simulator.rs`). Every test flushes what it loads and evicts what it
 //! persists, because the simulator is shared across tests.
+#![cfg(feature = "simulator")]
 
 mod common;
 
