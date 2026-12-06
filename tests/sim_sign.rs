@@ -1,7 +1,9 @@
 //! Key-operation and attestation integration tests against a simulator:
 //! signing and verification (TPM and host side), hash tickets and
-//! sequences, HMAC, ECDH, RSA encryption, symmetric encryption, quotes and
-//! certifications.
+//! sequences, HMAC, ECDH, RSA encryption, symmetric encryption, quotes,
+//! certifications and the other two-authorization commands (`Certify`,
+//! `GetTime`, `NV_Certify`, the audit digests, `EventSequenceComplete`) over
+//! passwords, HMAC sessions and mixes of both.
 //!
 //! Skipped unless `PURECRYPTO_TPM_SIM` names the simulator's data socket (see
 //! `tests/simulator.rs`). Every test flushes what it loads.
@@ -15,17 +17,21 @@ use purecrypto::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
 use purecrypto::hash::{Digest, Hmac, Sha256};
 use purecrypto::rng::OsRng;
 use purecrypto_tpm::commands::CreatePrimaryResult;
+use purecrypto_tpm::commands::nv::NvAuthHandle;
+use purecrypto_tpm::marshal::Marshal;
+use purecrypto_tpm::session::{SessionCipher, SessionOptions};
 use purecrypto_tpm::transport::SimulatorTransport;
 use purecrypto_tpm::types::attest::{Attested, TPM_GENERATED_VALUE};
-use purecrypto_tpm::types::attributes::ObjectAttributes;
-use purecrypto_tpm::types::constants::{Alg, cap, rh, st};
+use purecrypto_tpm::types::attributes::{ObjectAttributes, SessionAttributes};
+use purecrypto_tpm::types::constants::{Alg, cap, ht, rh, st};
 use purecrypto_tpm::types::handles::Handle;
+use purecrypto_tpm::types::nv::{NvAttributes, NvPublic, NvType};
 use purecrypto_tpm::types::signature::{EccPoint, RsaDecryptScheme, SigScheme, Signature, Ticket};
 use purecrypto_tpm::types::structures::{
     Buffer, PcrSelection, PcrSelectionList, Public, SensitiveCreate, SymDefObject,
 };
 use purecrypto_tpm::verify::{self, VerifyError};
-use purecrypto_tpm::{Auth, Error, Tpm};
+use purecrypto_tpm::{Auth, AuthEntry, Error, Tpm};
 
 type Sim = Tpm<SimulatorTransport>;
 
@@ -41,6 +47,10 @@ fn connect_clean() -> Option<(Sim, std::sync::MutexGuard<'static, ()>)> {
         let at = 4 + 4 * i;
         let h = u32::from_be_bytes(caps.data[at..at + 4].try_into().unwrap());
         let _ = tpm.flush_context(Handle(h));
+    }
+    // Likewise for HMAC sessions a failed test left open.
+    for h in tpm.list_handles(ht::LOADED_SESSION).unwrap_or_default() {
+        let _ = tpm.flush_context(h);
     }
     Some((tpm, guard))
 }
@@ -697,5 +707,552 @@ fn certify_and_get_time_with_passwords() {
     }
 
     tpm.flush_context(srk.handle).unwrap();
+    tpm.flush_context(ak.handle).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Multi-authorization attestation: Certify, GetTime, NV_Certify, audit
+// digests, and EventSequenceComplete.
+// ---------------------------------------------------------------------------
+
+/// A primary signing key (in `hierarchy`) whose own auth value is `auth`.
+fn primary_with_auth(
+    tpm: &mut Sim,
+    hierarchy: u32,
+    template: &Public,
+    auth: &[u8],
+) -> CreatePrimaryResult {
+    primary_with(
+        tpm,
+        hierarchy,
+        template,
+        &SensitiveCreate {
+            user_auth: Buffer::from(auth),
+            data: Buffer::empty(),
+        },
+    )
+}
+
+#[test]
+fn certify_hmac_object_password_signer() {
+    let Some((mut tpm, _guard)) = connect_clean() else {
+        return;
+    };
+    let obj_auth = b"object-auth";
+    let sign_auth = b"signer-auth";
+    let mut template = Public::ecc_signing(Alg::SHA256);
+    template.attributes = template.attributes.with(ObjectAttributes::NO_DA);
+    let object = primary_with_auth(&mut tpm, rh::OWNER, &template, obj_auth);
+    let ak = primary_with_auth(
+        &mut tpm,
+        rh::OWNER,
+        &Public::rsa_restricted_signing(Alg::SHA256),
+        sign_auth,
+    );
+    let ak_public = ak.public_area().unwrap();
+    let object_public = object.public_area().unwrap();
+    let mut s = tpm.start_hmac_session(Alg::SHA256).expect("hmac session");
+
+    // Twice, so the session's nonce chain advances across commands.
+    for nonce in [&b"certify-1"[..], b"certify-2"] {
+        let res = tpm
+            .certify(
+                object.handle,
+                object.name.as_slice(),
+                ak.handle,
+                ak.name.as_slice(),
+                nonce,
+                &SigScheme::Null,
+                &mut Auth::Multi(vec![
+                    AuthEntry::Session {
+                        session: &mut s,
+                        auth_value: obj_auth,
+                    },
+                    AuthEntry::Password(sign_auth),
+                ]),
+            )
+            .expect("certify (HMAC object, password signer)");
+        let attest = verify::verify_certify(
+            &ak_public,
+            res.attest_bytes.as_slice(),
+            &res.signature,
+            nonce,
+            &object_public,
+        )
+        .expect("host certify verification");
+        assert_eq!(attest, res.attest().unwrap());
+        // The Name form works too, and another object's Name is rejected.
+        verify::verify_certify(
+            &ak_public,
+            res.attest_bytes.as_slice(),
+            &res.signature,
+            nonce,
+            object.name.as_slice(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify::verify_certify(
+                &ak_public,
+                res.attest_bytes.as_slice(),
+                &res.signature,
+                nonce,
+                ak.name.as_slice(),
+            ),
+            Err(VerifyError::NameMismatch)
+        ));
+    }
+
+    // A wrong object auth through the HMAC session is refused (the object
+    // is noDA, so this does not count towards a dictionary-attack lockout).
+    let bad = tpm.certify(
+        object.handle,
+        object.name.as_slice(),
+        ak.handle,
+        ak.name.as_slice(),
+        b"",
+        &SigScheme::Null,
+        &mut Auth::Multi(vec![
+            AuthEntry::Session {
+                session: &mut s,
+                auth_value: b"wrong",
+            },
+            AuthEntry::Password(sign_auth),
+        ]),
+    );
+    assert!(matches!(bad, Err(Error::Tpm(_))), "{bad:?}");
+
+    // A failed authorization leaves the session loaded.
+    tpm.flush_session(s).expect("flush session");
+    tpm.flush_context(object.handle).unwrap();
+    tpm.flush_context(ak.handle).unwrap();
+}
+
+#[test]
+fn certify_both_hmac_with_parameter_encryption() {
+    let Some((mut tpm, _guard)) = connect_clean() else {
+        return;
+    };
+    let obj_auth = b"object-auth-2";
+    let sign_auth = b"signer-auth-2";
+    let object = primary_with_auth(&mut tpm, rh::OWNER, &Public::srk_ecc_p256(), obj_auth);
+    let ak = primary_with_auth(
+        &mut tpm,
+        rh::ENDORSEMENT,
+        &Public::ecc_restricted_signing(Alg::SHA256),
+        sign_auth,
+    );
+    let ak_public = ak.public_area().unwrap();
+    let mut s_obj = tpm.start_hmac_session(Alg::SHA256).expect("object session");
+    // The signer's session also encrypts qualifyingData and the returned
+    // attestation (AES-128-CFB keyed by its auth value: unsalted, unbound).
+    let mut s_sign = tpm
+        .start_session(
+            &SessionOptions::new(Alg::SHA256)
+                .cipher(SessionCipher::aes128_cfb())
+                .attributes(
+                    SessionAttributes::continue_session()
+                        .with(SessionAttributes::DECRYPT | SessionAttributes::ENCRYPT),
+                ),
+        )
+        .expect("signer session");
+
+    for nonce in [&b"both-hmac-1"[..], b"both-hmac-2"] {
+        let res = tpm
+            .certify(
+                object.handle,
+                object.name.as_slice(),
+                ak.handle,
+                ak.name.as_slice(),
+                nonce,
+                &SigScheme::Null,
+                &mut Auth::Multi(vec![
+                    AuthEntry::Session {
+                        session: &mut s_obj,
+                        auth_value: obj_auth,
+                    },
+                    AuthEntry::Session {
+                        session: &mut s_sign,
+                        auth_value: sign_auth,
+                    },
+                ]),
+            )
+            .expect("certify (both HMAC)");
+        let attest = verify::verify_certify(
+            &ak_public,
+            res.attest_bytes.as_slice(),
+            &res.signature,
+            nonce,
+            object.name.as_slice(),
+        )
+        .expect("host certify verification");
+        assert!(matches!(attest.attested, Attested::Certify(_)));
+    }
+
+    tpm.flush_session(s_obj).unwrap();
+    tpm.flush_session(s_sign).unwrap();
+    tpm.flush_context(object.handle).unwrap();
+    tpm.flush_context(ak.handle).unwrap();
+}
+
+#[test]
+fn get_time_under_endorsement() {
+    let Some((mut tpm, _guard)) = connect_clean() else {
+        return;
+    };
+    let ak = primary(
+        &mut tpm,
+        rh::ENDORSEMENT,
+        &Public::ecc_restricted_signing(Alg::SHA256),
+    );
+    let ak_public = ak.public_area().unwrap();
+    // Endorsement hierarchy (empty auth) over an HMAC session, signer by
+    // password.
+    let mut s = tpm.start_hmac_session(Alg::SHA256).unwrap();
+    let res = tpm
+        .get_time(
+            Handle(rh::ENDORSEMENT),
+            ak.handle,
+            ak.name.as_slice(),
+            b"time-nonce",
+            &SigScheme::Null,
+            &mut Auth::Multi(vec![
+                AuthEntry::Session {
+                    session: &mut s,
+                    auth_value: b"",
+                },
+                AuthEntry::Password(b""),
+            ]),
+        )
+        .expect("get_time");
+    let attest = verify::verify_time(
+        &ak_public,
+        res.attest_bytes.as_slice(),
+        &res.signature,
+        b"time-nonce",
+    )
+    .expect("host time verification");
+    let Attested::Time(t) = attest.attested else {
+        unreachable!("verify_time checked the type");
+    };
+    assert!(t.clock_info.clock > 0);
+    // Signed by an endorsement-hierarchy key, so the header's clock is not
+    // obfuscated and agrees with the time body.
+    assert_eq!(attest.clock_info, t.clock_info);
+    assert!(matches!(
+        verify::verify_certify(
+            &ak_public,
+            res.attest_bytes.as_slice(),
+            &res.signature,
+            b"time-nonce",
+            ak.name.as_slice(),
+        ),
+        Err(VerifyError::WrongAttestType)
+    ));
+
+    tpm.flush_session(s).unwrap();
+    tpm.flush_context(ak.handle).unwrap();
+}
+
+#[test]
+fn nv_certify_written_index() {
+    let Some((mut tpm, _guard)) = connect_clean() else {
+        return;
+    };
+    let nv_auth = b"nv-certify-auth";
+    let attrs = NvAttributes::new(NvType::Ordinary)
+        | NvAttributes::AUTHWRITE
+        | NvAttributes::AUTHREAD
+        | NvAttributes::NO_DA;
+    let public = NvPublic::new(Handle(0x0150_00A0), Alg::SHA256, attrs, 32);
+    if let Ok(old) = tpm.nv_read_public(public.nv_index) {
+        tpm.nv_undefine_space(Handle(rh::OWNER), &old, &mut pw())
+            .expect("undefine leftover index");
+    }
+    let mut index = tpm
+        .nv_define_space(Handle(rh::OWNER), nv_auth, &public, &mut pw())
+        .expect("define");
+    let data: Vec<u8> = (0..32u8).map(|i| i ^ 0x5A).collect();
+    tpm.nv_write(
+        NvAuthHandle::Index,
+        &mut index,
+        &data,
+        0,
+        &mut Auth::Password(nv_auth),
+    )
+    .expect("write");
+
+    let ak = primary(
+        &mut tpm,
+        rh::OWNER,
+        &Public::ecc_restricted_signing(Alg::SHA256),
+    );
+    let ak_public = ak.public_area().unwrap();
+    let mut s = tpm.start_hmac_session(Alg::SHA256).unwrap();
+    let res = tpm
+        .nv_certify(
+            ak.handle,
+            ak.name.as_slice(),
+            NvAuthHandle::Index,
+            &index,
+            b"nv-nonce",
+            &SigScheme::Null,
+            12,
+            4,
+            &mut Auth::Multi(vec![
+                AuthEntry::Password(b""),
+                AuthEntry::Session {
+                    session: &mut s,
+                    auth_value: nv_auth,
+                },
+            ]),
+        )
+        .expect("nv_certify");
+    let attest = verify::verify_nv_certify(
+        &ak_public,
+        res.attest_bytes.as_slice(),
+        &res.signature,
+        b"nv-nonce",
+        index.public(),
+        4,
+        &data[4..16],
+    )
+    .expect("host NV certify verification");
+    match &attest.attested {
+        Attested::Nv(n) => assert_eq!(n.index_name.as_slice(), index.name()),
+        other => panic!("not an NV attestation: {other:?}"),
+    }
+    verify::verify_nv_certify(
+        &ak_public,
+        res.attest_bytes.as_slice(),
+        &res.signature,
+        b"nv-nonce",
+        index.name(),
+        4,
+        &data[4..16],
+    )
+    .unwrap();
+    assert!(matches!(
+        verify::verify_nv_certify(
+            &ak_public,
+            res.attest_bytes.as_slice(),
+            &res.signature,
+            b"nv-nonce",
+            index.public(),
+            4,
+            &data[5..17],
+        ),
+        Err(VerifyError::NvContentsMismatch)
+    ));
+    // The Name before the first write (WRITTEN clear) is not the certified
+    // one.
+    assert!(matches!(
+        verify::verify_nv_certify(
+            &ak_public,
+            res.attest_bytes.as_slice(),
+            &res.signature,
+            b"nv-nonce",
+            &public,
+            4,
+            &data[4..16],
+        ),
+        Err(VerifyError::NameMismatch)
+    ));
+
+    tpm.flush_session(s).unwrap();
+    tpm.flush_context(ak.handle).unwrap();
+    tpm.nv_undefine_space(Handle(rh::OWNER), &index, &mut pw())
+        .expect("undefine");
+}
+
+#[test]
+fn event_sequence_extends_pcr16() {
+    let Some((mut tpm, _guard)) = connect_clean() else {
+        return;
+    };
+    const PCR: u32 = 16;
+    tpm.pcr_reset(PCR, &mut pw()).expect("PCR_Reset 16");
+    assert_eq!(
+        tpm.pcr_read_one(Alg::SHA256, PCR as u8)
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        &[0u8; 32]
+    );
+
+    let seq_auth = b"event-seq";
+    let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+    let seq = tpm
+        .hash_sequence_start(seq_auth, Alg::NULL)
+        .expect("start event sequence");
+    let (body, last) = data.split_at(2048);
+    let (first, second) = body.split_at(1024);
+    tpm.sequence_update(seq, first, &mut Auth::Password(seq_auth))
+        .expect("update (password)");
+    // A sequence's Name is empty; an HMAC session must bind that, not the
+    // handle.
+    let mut s = tpm.start_hmac_session(Alg::SHA256).unwrap();
+    tpm.sequence_update(
+        seq,
+        second,
+        &mut Auth::Session {
+            session: &mut s,
+            auth_value: seq_auth,
+        },
+    )
+    .expect("update (HMAC)");
+    // PCR by password, the sequence through the HMAC session.
+    let digests = tpm
+        .event_sequence_complete(
+            Handle(PCR),
+            seq,
+            last,
+            &mut Auth::Multi(vec![
+                AuthEntry::Password(b""),
+                AuthEntry::Session {
+                    session: &mut s,
+                    auth_value: seq_auth,
+                },
+            ]),
+        )
+        .expect("EventSequenceComplete");
+    tpm.flush_session(s).unwrap();
+
+    let event_digest = sha256(&data);
+    let sha = digests
+        .iter()
+        .find(|d| d.alg == Alg::SHA256)
+        .expect("a SHA-256 digest");
+    assert_eq!(sha.digest.as_slice(), event_digest.as_slice());
+
+    // PCR_new = H(PCR_old || digest), with PCR_old all zeros after the reset.
+    let mut extend = vec![0u8; 32];
+    extend.extend_from_slice(&event_digest);
+    let expected = sha256(&extend);
+    let got = tpm.pcr_read_one(Alg::SHA256, PCR as u8).unwrap().unwrap();
+    assert_eq!(got.as_slice(), expected.as_slice());
+
+    // TPM_RH_NULL as the PCR only computes the digests.
+    let seq = tpm.hash_sequence_start(b"", Alg::NULL).unwrap();
+    let digests = tpm
+        .event_sequence_complete(
+            Handle(rh::NULL),
+            seq,
+            b"abc",
+            &mut Auth::Multi(vec![AuthEntry::Password(b""), AuthEntry::Password(b"")]),
+        )
+        .expect("EventSequenceComplete into TPM_RH_NULL");
+    let sha = digests.iter().find(|d| d.alg == Alg::SHA256).unwrap();
+    assert_eq!(sha.digest.as_slice(), sha256(b"abc").as_slice());
+    assert_eq!(
+        tpm.pcr_read_one(Alg::SHA256, PCR as u8)
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        expected.as_slice()
+    );
+
+    tpm.pcr_reset(PCR, &mut pw()).unwrap();
+}
+
+#[test]
+fn command_and_session_audit_digests() {
+    let Some((mut tpm, _guard)) = connect_clean() else {
+        return;
+    };
+    let ak = primary(
+        &mut tpm,
+        rh::ENDORSEMENT,
+        &Public::ecc_restricted_signing(Alg::SHA256),
+    );
+    let ak_public = ak.public_area().unwrap();
+
+    // Command audit: the audited list may well be empty; it must still
+    // parse and verify.
+    let res = tpm
+        .get_command_audit_digest(
+            Handle(rh::ENDORSEMENT),
+            ak.handle,
+            ak.name.as_slice(),
+            b"audit-nonce",
+            &SigScheme::Null,
+            &mut Auth::Multi(vec![AuthEntry::Password(b""), AuthEntry::Password(b"")]),
+        )
+        .expect("GetCommandAuditDigest");
+    let attest = verify::verify_attestation(
+        &ak_public,
+        res.attest_bytes.as_slice(),
+        &res.signature,
+        b"audit-nonce",
+    )
+    .expect("host verification");
+    match attest.attested {
+        Attested::CommandAudit(a) => {
+            assert_eq!(a.command_digest.len(), a.digest_alg.digest_size().unwrap());
+        }
+        other => panic!("not a command-audit attestation: {other:?}"),
+    }
+
+    // Session audit: audit one successful TPM2_Sign in an HMAC session, then
+    // have the TPM sign that session's digest and recompute it host-side.
+    let mut audit = tpm.start_hmac_session(Alg::SHA256).unwrap();
+    audit.attributes = audit.attributes.with(SessionAttributes::AUDIT);
+    let t = tpm
+        .hash_with_ticket(b"audited", Alg::SHA256, Handle(rh::ENDORSEMENT))
+        .unwrap();
+    let sig = tpm
+        .sign(
+            ak.handle,
+            ak.name.as_slice(),
+            t.digest.as_slice(),
+            &SigScheme::Null,
+            &t.validation,
+            &mut Auth::Session {
+                session: &mut audit,
+                auth_value: b"",
+            },
+        )
+        .expect("audited sign");
+    // Part 1, §32.3: sessionDigest_new = H(sessionDigest_old || cpHash ||
+    // rpHash), starting from zeros.
+    let cc_sign = 0x0000_015Du32.to_be_bytes();
+    let mut cp = cc_sign.to_vec();
+    cp.extend_from_slice(ak.name.as_slice());
+    cp.extend_from_slice(&(t.digest.len() as u16).to_be_bytes());
+    cp.extend_from_slice(t.digest.as_slice());
+    cp.extend_from_slice(&SigScheme::Null.to_bytes());
+    cp.extend_from_slice(&t.validation.to_bytes());
+    let mut rp = 0u32.to_be_bytes().to_vec();
+    rp.extend_from_slice(&cc_sign);
+    rp.extend_from_slice(&sig.to_bytes());
+    let mut chain = vec![0u8; 32];
+    chain.extend_from_slice(&sha256(&cp));
+    chain.extend_from_slice(&sha256(&rp));
+    let expected_session_digest = sha256(&chain);
+
+    let res = tpm
+        .get_session_audit_digest(
+            Handle(rh::ENDORSEMENT),
+            ak.handle,
+            ak.name.as_slice(),
+            audit.handle,
+            b"",
+            &SigScheme::Null,
+            &mut Auth::Multi(vec![AuthEntry::Password(b""), AuthEntry::Password(b"")]),
+        )
+        .expect("GetSessionAuditDigest");
+    let attest =
+        verify::verify_attestation(&ak_public, res.attest_bytes.as_slice(), &res.signature, b"")
+            .expect("host verification");
+    match attest.attested {
+        Attested::SessionAudit(a) => {
+            assert_eq!(
+                a.session_digest.as_slice(),
+                expected_session_digest.as_slice()
+            );
+        }
+        other => panic!("not a session-audit attestation: {other:?}"),
+    }
+
+    tpm.flush_session(audit).unwrap();
     tpm.flush_context(ak.handle).unwrap();
 }
