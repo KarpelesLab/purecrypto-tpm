@@ -19,9 +19,8 @@
 //!    `TPMS_ATTEST`, decoded capabilities and `TPMT_SENSITIVE`.
 //! 3. **Transport** ([`transport`]): a [`Transport`](transport::Transport)
 //!    trait with two `std` backends: the Linux character device
-//!    ([`DeviceTransport`](transport::DeviceTransport)) and the
-//!    Microsoft/swtpm simulator socket
-//!    ([`SimulatorTransport`](transport::SimulatorTransport)).
+//!    ([`DeviceTransport`]) and the Microsoft/swtpm simulator socket
+//!    ([`SimulatorTransport`]).
 //! 4. **Sessions** ([`session`]): HMAC, policy and trial sessions, unbound
 //!    or bound, unsalted or salted ([`SaltKey`](session::SaltKey)), with
 //!    AES-CFB or XOR parameter encryption, up to three per command.
@@ -59,7 +58,25 @@
 //! build with `default-features = false` to drive your own
 //! [`Transport`](transport::Transport) on bare metal. (The crate always needs
 //! `alloc`.)
-
+//!
+// The OS transports only exist with their features; without them (e.g. a
+// `--no-default-features` doc build) point the links at docs.rs instead.
+#![cfg_attr(
+    feature = "device",
+    doc = "[`DeviceTransport`]: transport::DeviceTransport"
+)]
+#![cfg_attr(
+    not(feature = "device"),
+    doc = "[`DeviceTransport`]: https://docs.rs/purecrypto-tpm/latest/purecrypto_tpm/transport/struct.DeviceTransport.html"
+)]
+#![cfg_attr(
+    feature = "simulator",
+    doc = "[`SimulatorTransport`]: transport::SimulatorTransport"
+)]
+#![cfg_attr(
+    not(feature = "simulator"),
+    doc = "[`SimulatorTransport`]: https://docs.rs/purecrypto-tpm/latest/purecrypto_tpm/transport/struct.SimulatorTransport.html"
+)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

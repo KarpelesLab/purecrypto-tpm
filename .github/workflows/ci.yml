@@ -162,3 +162,8 @@ jobs:
 
       - name: cargo doc --no-deps --all-features
         run: cargo doc --no-deps --all-features
+
+      # The no_std core's docs: links to std-only items (the OS transports)
+      # must still resolve when those items are compiled out.
+      - name: cargo doc --no-deps --no-default-features
+        run: cargo doc --no-deps --no-default-features

@@ -12,6 +12,23 @@
 //! * [`SimulatorTransport`] — the Microsoft *MS Simulator* (`ms-tpm-20-ref`,
 //!   also spoken by `swtpm --tpm2`) TCP protocol, for testing without
 //!   hardware or root.
+//!
+//! (They need the `device` / `simulator` features, both on by default.)
+//!
+// Without those features the types do not exist; link to docs.rs instead.
+#![cfg_attr(feature = "device", doc = "[`DeviceTransport`]: DeviceTransport")]
+#![cfg_attr(
+    not(feature = "device"),
+    doc = "[`DeviceTransport`]: https://docs.rs/purecrypto-tpm/latest/purecrypto_tpm/transport/struct.DeviceTransport.html"
+)]
+#![cfg_attr(
+    feature = "simulator",
+    doc = "[`SimulatorTransport`]: SimulatorTransport"
+)]
+#![cfg_attr(
+    not(feature = "simulator"),
+    doc = "[`SimulatorTransport`]: https://docs.rs/purecrypto-tpm/latest/purecrypto_tpm/transport/struct.SimulatorTransport.html"
+)]
 
 use alloc::vec::Vec;
 
