@@ -20,6 +20,8 @@ use crate::types::structures::{Buffer, Public};
 pub mod attest;
 pub mod context;
 pub mod crypto_ops;
+pub mod credential;
+pub mod duplication;
 pub mod hierarchy;
 pub mod misc;
 pub mod nv;
@@ -154,4 +156,94 @@ pub struct PcrReadResult {
     pub selection: crate::types::structures::PcrSelectionList,
     /// The digest values, positionally matching `selection`.
     pub values: alloc::vec::Vec<Buffer>,
+}
+
+// ---------------------------------------------------------------------------
+// Credential activation and duplication results.
+// ---------------------------------------------------------------------------
+
+/// The outcome of `TPM2_MakeCredential` (Part 3, §12.6), or of the host-side
+/// [`make_credential_with_rng`](crate::credential::make_credential_with_rng): the two inputs of
+/// [`Tpm::activate_credential`](crate::Tpm::activate_credential).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MakeCredentialResult {
+    /// `TPM2B_ID_OBJECT` contents: `TPM2B_DIGEST(integrityHMAC) ||
+    /// encIdentity`.
+    pub credential_blob: Buffer,
+    /// `TPM2B_ENCRYPTED_SECRET` contents: the seed, encrypted to the
+    /// protecting key.
+    pub secret: Buffer,
+}
+
+impl MakeCredentialResult {
+    /// Wraps a `credentialBlob` / `secret` pair received from elsewhere (for
+    /// example a remote credential issuer).
+    pub fn new(credential_blob: Buffer, secret: Buffer) -> Self {
+        MakeCredentialResult {
+            credential_blob,
+            secret,
+        }
+    }
+}
+
+/// The outcome of `TPM2_Duplicate` (Part 3, §13.1).
+///
+/// [`to_import_blob`](Self::to_import_blob) turns it into the input of
+/// [`Tpm::import`](crate::Tpm::import) under the new parent.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DuplicateResult {
+    /// `TPM2B_DATA` contents (`encryptionKeyOut`): the inner-wrapper key the
+    /// TPM generated, or empty if the caller supplied one (or there is no
+    /// inner wrapper). Secret.
+    pub encryption_key_out: Buffer,
+    /// `TPM2B_PRIVATE` contents (`duplicate`).
+    pub duplicate: Buffer,
+    /// `TPM2B_ENCRYPTED_SECRET` contents (`outSymSeed`): the outer-wrapper
+    /// seed encrypted to the new parent, or empty for `TPM_RH_NULL`.
+    pub out_sym_seed: Buffer,
+}
+
+impl DuplicateResult {
+    /// The [`ImportBlob`](crate::credential::ImportBlob) for the duplicated
+    /// object, whose public area is `public`. `encryption_key` is the inner
+    /// key: the one passed to `TPM2_Duplicate`, or `None` to use
+    /// [`encryption_key_out`](Self::encryption_key_out). `symmetric_alg` is
+    /// the inner cipher that was requested.
+    pub fn to_import_blob(
+        &self,
+        public: Public,
+        encryption_key: Option<&[u8]>,
+        symmetric_alg: crate::types::structures::SymDefObject,
+    ) -> crate::credential::ImportBlob {
+        let encryption_key = match encryption_key {
+            Some(k) => Buffer::from(k),
+            None => self.encryption_key_out.clone(),
+        };
+        crate::credential::ImportBlob {
+            public,
+            duplicate: self.duplicate.clone(),
+            in_sym_seed: self.out_sym_seed.clone(),
+            encryption_key,
+            symmetric_alg,
+        }
+    }
+}
+
+impl Drop for DuplicateResult {
+    fn drop(&mut self) {
+        purecrypto::zeroize::Zeroize::zeroize(&mut self.encryption_key_out.0);
+    }
+}
+
+/// The outcome of `TPM2_Rewrap` (Part 3, §13.2): the object re-wrapped to
+/// the new parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RewrapResult {
+    /// `TPM2B_PRIVATE` contents (`outDuplicate`).
+    pub duplicate: Buffer,
+    /// `TPM2B_ENCRYPTED_SECRET` contents (`outSymSeed`).
+    pub out_sym_seed: Buffer,
 }

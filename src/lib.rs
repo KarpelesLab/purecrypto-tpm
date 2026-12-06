@@ -58,6 +58,7 @@ pub mod types;
 pub mod verify;
 
 pub mod commands;
+pub mod credential;
 
 mod crypto;
 mod tpm;

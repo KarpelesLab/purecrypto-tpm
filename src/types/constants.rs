@@ -548,3 +548,22 @@ pub mod pt_pcr {
 // ============================================================================
 // End capability-related constants.
 // ============================================================================
+
+// ---------------------------------------------------------------------------
+// Credential activation and duplication (Part 3, §12.5-12.6 and §13). Kept as
+// a separate block so concurrent additions merge cleanly.
+// ---------------------------------------------------------------------------
+
+/// `TPM_CC` codes of the credential and duplication commands (Part 2, §6.5.2).
+pub mod cc_credential {
+    /// `TPM2_ActivateCredential`.
+    pub const ACTIVATE_CREDENTIAL: u32 = 0x0000_0147;
+    /// `TPM2_Duplicate`.
+    pub const DUPLICATE: u32 = 0x0000_014B;
+    /// `TPM2_Rewrap`.
+    pub const REWRAP: u32 = 0x0000_0152;
+    /// `TPM2_Import`.
+    pub const IMPORT: u32 = 0x0000_0156;
+    /// `TPM2_MakeCredential`.
+    pub const MAKE_CREDENTIAL: u32 = 0x0000_0168;
+}
