@@ -468,3 +468,97 @@ fn load_external_public_only() {
     tpm.flush_context(key.handle).expect("flush key");
     tpm.flush_context(parent).expect("flush parent");
 }
+
+// ----- HMAC-session variants of the auth-changing commands ----------------
+//
+// TPM2_HierarchyChangeAuth stores the new auth value before the response is
+// built, so the response HMAC is keyed with it (ms-tpm-20-ref
+// `ComputeResponseHMAC` re-reads the entity's authValue). A password
+// authorization has no response HMAC, so only these variants exercise that.
+
+/// Changes the owner auth `old` -> `new` and back with HMAC sessions made by
+/// `start`, checking the new value works in between. The owner auth is
+/// restored with a password whatever happens.
+fn owner_auth_round_trip(
+    tpm: &mut Tpm<SimulatorTransport>,
+    mut s: purecrypto_tpm::Session,
+    new: &[u8],
+) {
+    let set = tpm.hierarchy_change_auth(
+        Handle(rh::OWNER),
+        new,
+        &mut Auth::Session {
+            session: &mut s,
+            auth_value: b"",
+        },
+    );
+    let used = set.as_ref().ok().map(|_| {
+        tpm.create_primary(
+            Handle(rh::OWNER),
+            &SensitiveCreate::default(),
+            &Public::ecc_storage_parent(Alg::SHA256),
+            &mut Auth::Session {
+                session: &mut s,
+                auth_value: new,
+            },
+        )
+    });
+    let reset = set.as_ref().ok().map(|_| {
+        tpm.hierarchy_change_auth(
+            Handle(rh::OWNER),
+            b"",
+            &mut Auth::Session {
+                session: &mut s,
+                auth_value: new,
+            },
+        )
+    });
+    if !matches!(reset, Some(Ok(()))) {
+        let _ = tpm.hierarchy_change_auth(Handle(rh::OWNER), b"", &mut Auth::Password(new));
+    }
+    let _ = tpm.flush_session(s);
+    set.expect("set owner auth over an HMAC session");
+    let p = used.unwrap().expect("use the new owner auth");
+    tpm.flush_context(p.handle).expect("flush");
+    reset
+        .unwrap()
+        .expect("restore owner auth over an HMAC session");
+}
+
+#[test]
+fn hierarchy_change_auth_hmac_session() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let s = tpm.start_hmac_session(Alg::SHA256).expect("session");
+    owner_auth_round_trip(&mut tpm, s, b"owner-hmac");
+}
+
+#[test]
+fn hierarchy_change_auth_bound_encrypting_session() {
+    use purecrypto_tpm::session::{SaltKey, SessionCipher, SessionOptions};
+    use purecrypto_tpm::types::attributes::SessionAttributes;
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    // Bound to the owner hierarchy (with its current, empty auth) and salted,
+    // with the new auth value encrypted on the way in.
+    let (parent, parent_name, public) = primary(
+        &mut tpm,
+        rh::OWNER,
+        &Public::ecc_storage_parent(Alg::SHA256),
+    );
+    let salt = SaltKey::try_from(&Public::from_bytes(public.as_slice()).unwrap()).unwrap();
+    let owner = permanent_name(Handle(rh::OWNER));
+    let s = tpm
+        .start_session(
+            &SessionOptions::new(Alg::SHA256)
+                .cipher(SessionCipher::aes128_cfb())
+                .attributes(SessionAttributes::continue_session().with(SessionAttributes::DECRYPT))
+                .salted(parent, parent_name.as_slice(), &salt)
+                .bound(Handle(rh::OWNER), &owner, b""),
+        )
+        .expect("bound session");
+    owner_auth_round_trip(&mut tpm, s, b"owner-bound");
+    tpm.flush_context(parent).expect("flush parent");
+}
