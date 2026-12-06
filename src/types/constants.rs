@@ -257,6 +257,18 @@ pub mod cc {
     /// `TPM2_EventSequenceComplete`.
     pub const EVENT_SEQUENCE_COMPLETE: u32 = 0x0000_0185;
     // --- end multi-authorization attestation & audit ---
+    // --- ECC two-phase / anonymous signing, CertifyX509, EncryptDecrypt ---
+    /// `TPM2_EncryptDecrypt` (v1, Part 3, §15.2).
+    pub const ENCRYPT_DECRYPT: u32 = 0x0000_0164;
+    /// `TPM2_Commit` (Part 3, §19.2).
+    pub const COMMIT: u32 = 0x0000_018B;
+    /// `TPM2_ZGen_2Phase` (Part 3, §14.7).
+    pub const ZGEN_2PHASE: u32 = 0x0000_018D;
+    /// `TPM2_EC_Ephemeral` (Part 3, §19.3).
+    pub const EC_EPHEMERAL: u32 = 0x0000_018E;
+    /// `TPM2_CertifyX509` (Part 3, §18.8).
+    pub const CERTIFY_X509: u32 = 0x0000_0197;
+    // --- end ECC two-phase / anonymous signing, CertifyX509, EncryptDecrypt ---
     // --- dictionary-attack functions (Part 3, §25) ---
     /// `TPM2_DictionaryAttackLockReset`.
     pub const DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x0000_0139;

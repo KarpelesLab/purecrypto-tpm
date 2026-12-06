@@ -6,16 +6,21 @@
 //! * [`verify_signature`] / [`verify_digest`] check a [`Signature`] made by
 //!   `TPM2_Sign`, `TPM2_Quote`, `TPM2_Certify`, … over a message or a
 //!   digest. RSASSA (PKCS#1 v1.5) and RSA-PSS with SHA-1/SHA-256/SHA-384/
-//!   SHA-512, and ECDSA on NIST P-256, P-384 and P-521, are supported.
+//!   SHA-512, and ECDSA and EC-Schnorr on NIST P-256, P-384 and P-521 (and
+//!   EC-Schnorr on the SM2 curve), are supported.
+//! * [`verify_ecdaa`] checks an ECDAA signature (`TPM2_Commit` + `TPM2_Sign`)
+//!   against the commitments the TPM returned, and
+//!   [`ecdaa_basename_point`] computes the basename point `TPM2_Commit`
+//!   derives from `s2`.
 //! * [`verify_hmac`] checks an HMAC "signature" for a caller who knows the
 //!   key.
 //! * [`verify_quote`] checks a `TPM2_Quote`: the signature over the
 //!   attestation, the freshness nonce, the PCR selection and the PCR digest
 //!   recomputed from expected PCR values ([`pcr_digest`]).
 //! * [`verify_certify`], [`verify_nv_certify`] and [`verify_time`] check a
-//!   `TPM2_Certify`, `TPM2_NV_Certify` or `TPM2_GetTime` result: the
-//!   signature, the nonce, the attestation type and (for the certifications)
-//!   the certified Name and contents. [`verify_attestation`] does the
+//!   `TPM2_Certify`, `TPM2_NV_Certify` (contents or digest form) or
+//!   `TPM2_GetTime` result: the signature, the nonce, the attestation type
+//!   and (for the certifications) the certified Name and contents. [`verify_attestation`] does the
 //!   type-independent part for any other attestation (e.g. the audit
 //!   digests).
 //!
@@ -26,6 +31,15 @@
 //! trust. A signature by an unrestricted key proves nothing about the TPM's
 //! state, because such a key will sign any digest, including one of a forged
 //! `TPMS_ATTEST`.
+//!
+//! # EC-Schnorr
+//!
+//! The TPM's EC-Schnorr (Part 1, §C.4.3; the reference implementation's
+//! `SignEcSchnorr`) signs as `R = [k]G`, `r = H(x(R) || digest)` truncated
+//! to the byte length of the group order `n`, `s = k + r·d mod n`; it is
+//! verified by recomputing `x([s]G - [r]Q)`. The point arithmetic for this
+//! (and for [`verify_ecdaa`]) is done here on public values only, not in
+//! constant time.
 //!
 //! # RSA-PSS salt length
 //!
@@ -38,6 +52,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use purecrypto::bignum::BoxedUint;
+use purecrypto::ec::BoxedCurve;
 use purecrypto::ec::{BoxedEcdsaPublicKey, BoxedEcdsaSignature, CurveId};
 use purecrypto::hash::{Sha1, Sha256, Sha384, Sha512};
 use purecrypto::rsa::{BoxedRsaPublicKey, Pkcs1Digest};
@@ -48,8 +63,10 @@ use crate::types::attest::{Attest, Attested};
 use crate::types::attributes::ObjectAttributes;
 use crate::types::constants::Alg;
 use crate::types::nv::NvPublic;
-use crate::types::signature::Signature;
-use crate::types::structures::{EccPublicKey, PcrSelectionList, Public, RsaPublicKey, ecc_curve};
+use crate::types::signature::{EccPoint, Signature};
+use crate::types::structures::{
+    Buffer, EccPublicKey, PcrSelectionList, Public, RsaPublicKey, ecc_curve,
+};
 
 /// Why a host-side verification failed.
 #[derive(Debug)]
@@ -78,6 +95,9 @@ pub enum VerifyError {
     NameMismatch,
     /// The certified NV range (offset or contents) is not the expected one.
     NvContentsMismatch,
+    /// A point is not on the key's curve, or (for
+    /// [`ecdaa_basename_point`]) the basename's X coordinate has no point.
+    NotOnCurve,
     /// The attestation or a key could not be parsed.
     Malformed(Error),
 }
@@ -95,6 +115,7 @@ impl fmt::Display for VerifyError {
             VerifyError::PcrDigestMismatch => f.write_str("quoted PCR digest mismatch"),
             VerifyError::NameMismatch => f.write_str("certified Name mismatch"),
             VerifyError::NvContentsMismatch => f.write_str("certified NV contents mismatch"),
+            VerifyError::NotOnCurve => f.write_str("point not on the curve"),
             VerifyError::Malformed(e) => write!(f, "malformed input: {e}"),
         }
     }
@@ -139,8 +160,10 @@ pub fn verify_signature(public: &Public, message: &[u8], signature: &Signature) 
 /// `public`, as `TPM2_Sign` produced it from that digest.
 ///
 /// `digest` must be exactly the size of the signature's hash. Supports
-/// RSASSA, RSA-PSS (any salt length) and ECDSA on P-256/P-384/P-521. The key
-/// must have the `sign` attribute.
+/// RSASSA, RSA-PSS (any salt length), and ECDSA and EC-Schnorr on
+/// P-256/P-384/P-521 (EC-Schnorr also on the SM2 curve). The key must have
+/// the `sign` attribute. ECDAA signatures need the commitment: use
+/// [`verify_ecdaa`].
 pub fn verify_digest(public: &Public, digest: &[u8], signature: &Signature) -> Result<()> {
     if !public.attributes.contains(ObjectAttributes::SIGN_ENCRYPT) {
         return Err(VerifyError::KeyMismatch("key is not a signing key"));
@@ -161,6 +184,16 @@ pub fn verify_digest(public: &Public, digest: &[u8], signature: &Signature) -> R
             check_digest_len(*hash, digest)?;
             ecdsa_verify(&key, digest, r.as_slice(), s.as_slice())
         }
+        Signature::EcSchnorr { hash, r, s } => {
+            let key = public.ecc_public_key().ok_or(VerifyError::KeyMismatch(
+                "EC-Schnorr signature with a non-ECC key",
+            ))?;
+            check_digest_len(*hash, digest)?;
+            ecschnorr_verify(&key, *hash, digest, r.as_slice(), s.as_slice())
+        }
+        Signature::Ecdaa { .. } => Err(VerifyError::Unsupported(
+            "ECDAA signatures need the commitment; use verify_ecdaa",
+        )),
         Signature::Hmac { .. } => Err(VerifyError::Unsupported(
             "HMAC signatures need the key; use verify_hmac",
         )),
@@ -334,13 +367,19 @@ pub fn verify_certify<'a>(
 /// parsed attestation.
 ///
 /// Checks [`verify_attestation`] (signature, structure, nonce), that it is
-/// an NV attestation (`TPM_ST_ATTEST_NV`), that the index's Name is
-/// `expected_index`, and that the certified range starts at `offset` and
-/// holds exactly `contents`.
+/// an NV attestation, that the index's Name is `expected_index`, and the
+/// certified data:
 ///
-/// A digest-form NV certification (`TPM_ST_ATTEST_NV_DIGEST`, produced when
-/// `size` and `offset` are both zero) is rejected as
-/// [`VerifyError::WrongAttestType`]; check it with [`verify_attestation`].
+/// * for a `TPM_ST_ATTEST_NV` attestation ([`Attested::Nv`]), that the
+///   certified range starts at `offset` and holds exactly `contents`;
+/// * for the digest form, `TPM_ST_ATTEST_NV_DIGEST`
+///   ([`Attested::NvDigest`], what the TPM returns when `NV_Certify` is
+///   called with `size` and `offset` both zero), that `offset` is 0 and the
+///   attested `nvDigest` is the digest of `contents`, which must be the
+///   index's **entire** data. The digest is taken with the signing scheme's
+///   hash, i.e. the signature's hash (Part 2, §10.12.9; the reference
+///   implementation hashes all `dataSize` bytes with
+///   `inScheme.details.any.hashAlg`).
 pub fn verify_nv_certify<'a>(
     public: &Public,
     attest_bytes: &[u8],
@@ -351,13 +390,27 @@ pub fn verify_nv_certify<'a>(
     contents: &[u8],
 ) -> Result<Attest> {
     let attest = verify_attestation(public, attest_bytes, signature, nonce)?;
-    let Attested::Nv(info) = &attest.attested else {
-        return Err(VerifyError::WrongAttestType);
+    let (index_name, contents_ok) = match &attest.attested {
+        Attested::Nv(info) => (
+            &info.index_name,
+            info.offset == offset && info.nv_contents.as_slice() == contents,
+        ),
+        Attested::NvDigest(info) => {
+            // verify_attestation succeeded, so the signature has a hash.
+            let alg = signature
+                .hash()
+                .ok_or(VerifyError::Unsupported("NULL signature"))?;
+            (
+                &info.index_name,
+                offset == 0 && hash(alg, contents)? == info.nv_digest.as_slice(),
+            )
+        }
+        _ => return Err(VerifyError::WrongAttestType),
     };
-    if info.index_name.as_slice() != expected_index.into().name()?.as_slice() {
+    if index_name.as_slice() != expected_index.into().name()?.as_slice() {
         return Err(VerifyError::NameMismatch);
     }
-    if info.offset != offset || info.nv_contents.as_slice() != contents {
+    if !contents_ok {
         return Err(VerifyError::NvContentsMismatch);
     }
     Ok(attest)
@@ -574,11 +627,359 @@ fn ecdsa_verify(key: &EccPublicKey<'_>, digest: &[u8], r: &[u8], s: &[u8]) -> Re
         .map_err(|_| VerifyError::BadSignature)
 }
 
+// ---------------------------------------------------------------------------
+// EC-Schnorr and ECDAA
+// ---------------------------------------------------------------------------
+
+/// The curve arithmetic for a TPM curve identifier, if supported.
+fn curve_for(tpm_curve: u16) -> Result<ecc_math::Curve> {
+    use purecrypto::ec::CurveId;
+    let id = match tpm_curve {
+        ecc_curve::NIST_P256 => CurveId::P256,
+        ecc_curve::NIST_P384 => CurveId::P384,
+        ecc_curve::NIST_P521 => CurveId::P521,
+        ecc_curve::SM2_P256 => CurveId::Sm2p256v1,
+        _ => return Err(VerifyError::Unsupported("ECC curve")),
+    };
+    ecc_math::Curve::new(BoxedCurve::from(id)).ok_or(VerifyError::Unsupported("ECC curve"))
+}
+
+/// The key's public point, validated.
+fn key_point(curve: &ecc_math::Curve, key: &EccPublicKey<'_>) -> Result<ecc_math::Point> {
+    curve.point(key.x, key.y).ok_or(VerifyError::NotOnCurve)
+}
+
+/// EC-Schnorr verification as the reference implementation's
+/// `ValidateSignatureEcSchnorr`: `x(E) = x([s]G + [n - (r mod n)]Q)`, then
+/// `H(x(E) || digest)`, truncated to the order's byte length, must equal
+/// `r`.
+fn ecschnorr_verify(
+    key: &EccPublicKey<'_>,
+    alg: Alg,
+    digest: &[u8],
+    r: &[u8],
+    s: &[u8],
+) -> Result<()> {
+    let curve = curve_for(key.curve)?;
+    let q = key_point(&curve, key)?;
+    let n = curve.order();
+    let r_int = BoxedUint::from_be_bytes(r);
+    let s_int = BoxedUint::from_be_bytes(s);
+    if s_int.is_zero() || !s_int.lt(n) {
+        return Err(VerifyError::BadSignature);
+    }
+    let r_mod = r_int.reduce(n);
+    if r_mod.is_zero() {
+        return Err(VerifyError::BadSignature);
+    }
+    let rn = n.sub(&r_mod);
+    let e = curve.add(&curve.mul_g(&s_int), &curve.mul(&rn, &q));
+    let ex = curve
+        .x_bytes(&e, curve.order_len())
+        .ok_or(VerifyError::BadSignature)?;
+    let mut h = hash(alg, &[ex.as_slice(), digest].concat())?;
+    h.truncate(curve.order_len());
+    if BoxedUint::from_be_bytes(&h) == r_int {
+        Ok(())
+    } else {
+        Err(VerifyError::BadSignature)
+    }
+}
+
+/// Verifies an ECDAA signature made by `TPM2_Sign` with the counter of a
+/// `TPM2_Commit`, against the commitment that `TPM2_Commit` returned.
+///
+/// The TPM signs as `T = H(signatureR || digest)` (with `signatureR` the
+/// random nonce it returns in the signature) and `s = r + T·d mod n`, where
+/// `r` is the committed nonce (Part 1, §C.4.2; the reference
+/// implementation's `SignEcdaa`). This checks the resulting relation
+/// `[s]B = C + [T]K`:
+///
+/// * `basename = None`: `B` is the generator, `C` is `commitment` = the
+///   commit's `E` from a `TPM2_Commit` without `P1`, and `K` is the key's
+///   public point `Q` (from `public`);
+/// * `basename = Some((p2, k))`: `B` is the basename point `P2` (see
+///   [`ecdaa_basename_point`]), `C` is `commitment` = the commit's `L`, and
+///   `K` is the commit's `K = [d]P2`.
+///
+/// This is the TPM-side proof of knowledge only, for a verifier that knows
+/// the commitment (e.g. a DAA issuer during the join, or a test). Full DAA
+/// verification against an issuer credential (which needs pairings on a BN
+/// curve) is outside this crate. Supports the curves of
+/// [`verify_digest`]'s EC-Schnorr; `digest` must be the size of the
+/// signature's hash.
+pub fn verify_ecdaa(
+    public: &Public,
+    digest: &[u8],
+    signature: &Signature,
+    commitment: &EccPoint,
+    basename: Option<(&EccPoint, &EccPoint)>,
+) -> Result<()> {
+    if !public.attributes.contains(ObjectAttributes::SIGN_ENCRYPT) {
+        return Err(VerifyError::KeyMismatch("key is not a signing key"));
+    }
+    let Signature::Ecdaa { hash: alg, r, s } = signature else {
+        return Err(VerifyError::KeyMismatch("not an ECDAA signature"));
+    };
+    let key = public.ecc_public_key().ok_or(VerifyError::KeyMismatch(
+        "ECDAA signature with a non-ECC key",
+    ))?;
+    check_digest_len(*alg, digest)?;
+    let curve = curve_for(key.curve)?;
+    let point = |p: &EccPoint| {
+        curve
+            .point(p.x.as_slice(), p.y.as_slice())
+            .ok_or(VerifyError::NotOnCurve)
+    };
+    let (base, k) = match basename {
+        None => (curve.generator(), key_point(&curve, &key)?),
+        Some((p2, k)) => (point(p2)?, point(k)?),
+    };
+    let c = point(commitment)?;
+    let n = curve.order();
+    let s_int = BoxedUint::from_be_bytes(s.as_slice());
+    if s_int.is_zero() || !s_int.lt(n) {
+        return Err(VerifyError::BadSignature);
+    }
+    let t = BoxedUint::from_be_bytes(&hash(*alg, &[r.as_slice(), digest].concat())?).reduce(n);
+    let lhs = curve.mul(&s_int, &base);
+    let rhs = curve.add(&c, &curve.mul(&t, &k));
+    if !t.is_zero() && !lhs.is_infinity() && lhs == rhs {
+        Ok(())
+    } else {
+        Err(VerifyError::BadSignature)
+    }
+}
+
+/// The basename point `P2` that `TPM2_Commit` derives from `s2` (Part 3,
+/// §19.2): `x2 = H_nameAlg(s2) mod p` (`name_alg` is the signing key's Name
+/// algorithm) and a `y2` with `(x2, y2)` on `curve` (an [`ecc_curve`]
+/// value). Pass `s2` and the returned point's `y` to
+/// [`Tpm::commit`](crate::Tpm::commit).
+///
+/// Either square root makes a valid point; this returns one of them. About
+/// half of all `s2` values give an `x2` with no point
+/// ([`VerifyError::NotOnCurve`]): pick another `s2` then. Supports the
+/// curves of [`verify_ecdaa`].
+pub fn ecdaa_basename_point(name_alg: Alg, curve: u16, s2: &[u8]) -> Result<EccPoint> {
+    let c = curve_for(curve)?;
+    let x = BoxedUint::from_be_bytes(&hash(name_alg, s2)?).reduce(c.field());
+    let y = c.lift_x(&x).ok_or(VerifyError::NotOnCurve)?;
+    let flen = c.field_len();
+    Ok(EccPoint {
+        x: Buffer(x.to_be_bytes(flen)),
+        y: Buffer(y.to_be_bytes(flen)),
+    })
+}
+
+/// Affine short-Weierstrass arithmetic over a purecrypto curve, for the
+/// verification of EC-Schnorr and ECDAA (purecrypto 0.10 exposes point
+/// addition and `[k]G`, but no full `[k]P` for an arbitrary point).
+///
+/// Variable time: only for public inputs.
+mod ecc_math {
+    use purecrypto::bignum::{BoxedMontModulus, BoxedUint};
+    use purecrypto::ec::BoxedCurve;
+
+    /// A point: the identity or an affine `(x, y)` with reduced
+    /// coordinates.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum Point {
+        Infinity,
+        Affine(BoxedUint, BoxedUint),
+    }
+
+    impl Point {
+        pub(super) fn is_infinity(&self) -> bool {
+            matches!(self, Point::Infinity)
+        }
+    }
+
+    /// `y² = x³ + a·x + b` over `F_p`, with a generator `g` of prime order
+    /// `n`.
+    pub(super) struct Curve {
+        fp: BoxedMontModulus,
+        p: BoxedUint,
+        a: BoxedUint,
+        b: BoxedUint,
+        n: BoxedUint,
+        g: Point,
+        flen: usize,
+        nlen: usize,
+    }
+
+    impl Curve {
+        /// The arithmetic for `curve`, or `None` if its field is not
+        /// `p ≡ 3 (mod 4)` (needed by [`lift_x`](Self::lift_x)) or its
+        /// cofactor is not 1.
+        pub(super) fn new(curve: BoxedCurve) -> Option<Self> {
+            let p = curve.p();
+            if p.as_limbs().first().copied().unwrap_or(0) & 3 != 3
+                || curve.cofactor() != BoxedUint::from_u64(1)
+            {
+                return None;
+            }
+            let (a, b) = curve.coefficients();
+            let (gx, gy) = curve.generator();
+            Some(Curve {
+                fp: BoxedMontModulus::new(&p),
+                p,
+                a,
+                b,
+                n: curve.order(),
+                g: Point::Affine(gx, gy),
+                flen: curve.field_len(),
+                nlen: curve.order_len(),
+            })
+        }
+
+        pub(super) fn order(&self) -> &BoxedUint {
+            &self.n
+        }
+
+        pub(super) fn field(&self) -> &BoxedUint {
+            &self.p
+        }
+
+        pub(super) fn order_len(&self) -> usize {
+            self.nlen
+        }
+
+        pub(super) fn field_len(&self) -> usize {
+            self.flen
+        }
+
+        pub(super) fn generator(&self) -> Point {
+            self.g.clone()
+        }
+
+        /// `x³ + a·x + b`.
+        fn rhs(&self, x: &BoxedUint) -> BoxedUint {
+            let f = &self.fp;
+            let x3 = f.mul_mod(&f.mul_mod(x, x), x);
+            f.add_mod(&f.add_mod(&x3, &f.mul_mod(&self.a, x)), &self.b)
+        }
+
+        /// Parses big-endian coordinates into a point, checking that they
+        /// are reduced and on the curve.
+        pub(super) fn point(&self, x: &[u8], y: &[u8]) -> Option<Point> {
+            if x.len() > self.flen + 8 || y.len() > self.flen + 8 {
+                return None;
+            }
+            let x = BoxedUint::from_be_bytes(x);
+            let y = BoxedUint::from_be_bytes(y);
+            if !x.lt(&self.p) || !y.lt(&self.p) {
+                return None;
+            }
+            if self.fp.mul_mod(&y, &y) != self.rhs(&x) {
+                return None;
+            }
+            Some(Point::Affine(x, y))
+        }
+
+        /// A `y` with `(x, y)` on the curve, if there is one (`x < p`).
+        pub(super) fn lift_x(&self, x: &BoxedUint) -> Option<BoxedUint> {
+            let rhs = self.rhs(x);
+            // p ≡ 3 (mod 4): sqrt(a) = a^((p+1)/4) when a is a square.
+            let e = self.p.add(&BoxedUint::from_u64(1)).shr_bits(2);
+            let y = self.fp.pow(&rhs, &e);
+            (self.fp.mul_mod(&y, &y) == rhs).then_some(y)
+        }
+
+        /// The X coordinate, big-endian in `len` bytes, or `None` for the
+        /// identity.
+        pub(super) fn x_bytes(&self, p: &Point, len: usize) -> Option<alloc::vec::Vec<u8>> {
+            match p {
+                Point::Infinity => None,
+                Point::Affine(x, _) => {
+                    let v = x.to_be_bytes(self.flen);
+                    super::fixed_width(&v, len)
+                }
+            }
+        }
+
+        fn inv(&self, a: &BoxedUint) -> BoxedUint {
+            // Fermat: a^(p-2); a is nonzero wherever this is called.
+            self.fp.pow(a, &self.p.sub(&BoxedUint::from_u64(2)))
+        }
+
+        fn double(&self, pt: &Point) -> Point {
+            let f = &self.fp;
+            let Point::Affine(x, y) = pt else {
+                return Point::Infinity;
+            };
+            if y.is_zero() {
+                return Point::Infinity;
+            }
+            // λ = (3x² + a) / 2y
+            let x2 = f.mul_mod(x, x);
+            let num = f.add_mod(&f.add_mod(&f.add_mod(&x2, &x2), &x2), &self.a);
+            let lambda = f.mul_mod(&num, &self.inv(&f.add_mod(y, y)));
+            self.finish(&lambda, x, x, y)
+        }
+
+        /// `x3 = λ² - x1 - x2`, `y3 = λ(x1 - x3) - y1`.
+        fn finish(
+            &self,
+            lambda: &BoxedUint,
+            x1: &BoxedUint,
+            x2: &BoxedUint,
+            y1: &BoxedUint,
+        ) -> Point {
+            let f = &self.fp;
+            let x3 = f.sub_mod(&f.sub_mod(&f.mul_mod(lambda, lambda), x1), x2);
+            let y3 = f.sub_mod(&f.mul_mod(lambda, &f.sub_mod(x1, &x3)), y1);
+            Point::Affine(x3, y3)
+        }
+
+        pub(super) fn add(&self, p: &Point, q: &Point) -> Point {
+            let f = &self.fp;
+            match (p, q) {
+                (Point::Infinity, _) => q.clone(),
+                (_, Point::Infinity) => p.clone(),
+                (Point::Affine(x1, y1), Point::Affine(x2, y2)) => {
+                    if x1 == x2 {
+                        return if y1 == y2 {
+                            self.double(p)
+                        } else {
+                            Point::Infinity
+                        };
+                    }
+                    let lambda = f.mul_mod(&f.sub_mod(y2, y1), &self.inv(&f.sub_mod(x2, x1)));
+                    self.finish(&lambda, x1, x2, y1)
+                }
+            }
+        }
+
+        /// `[k]P` (`k` is reduced mod `n` first).
+        pub(super) fn mul(&self, k: &BoxedUint, p: &Point) -> Point {
+            let k = k.reduce(&self.n);
+            let mut acc = Point::Infinity;
+            for byte in k.to_be_bytes(self.nlen) {
+                for bit in (0..8).rev() {
+                    acc = self.double(&acc);
+                    if byte >> bit & 1 == 1 {
+                        acc = self.add(&acc, p);
+                    }
+                }
+            }
+            acc
+        }
+
+        /// `[k]G`.
+        pub(super) fn mul_g(&self, k: &BoxedUint) -> Point {
+            self.mul(k, &self.g)
+        }
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::marshal::Marshal;
-    use crate::types::attest::{CertifyInfo, ClockInfo, NvCertifyInfo, QuoteInfo, TimeAttestInfo};
+    use crate::types::attest::{
+        CertifyInfo, ClockInfo, NvCertifyInfo, NvDigestCertifyInfo, QuoteInfo, TimeAttestInfo,
+    };
     use crate::types::structures::{Buffer, PcrSelection, PublicId};
     use purecrypto::ec::BoxedEcdsaPrivateKey;
     use purecrypto::rng::OsRng;
@@ -793,6 +1194,199 @@ mod tests {
         unwritten.attributes = NvAttributes::AUTHREAD | NvAttributes::AUTHWRITE;
         assert!(matches!(
             verify_nv_certify(&public, &bytes, &s, b"", &unwritten, 2, b"abcd"),
+            Err(VerifyError::NameMismatch)
+        ));
+    }
+
+    /// A P-256 signing `Public` for the scalar `d`, and the scalar.
+    fn p256_key(d: &[u8]) -> (Public, BoxedUint) {
+        let sk = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, d).unwrap();
+        (ecc_public(&sk), BoxedUint::from_be_bytes(d))
+    }
+
+    fn scalar(seed: u8) -> Vec<u8> {
+        hash(Alg::SHA256, &[seed]).unwrap()
+    }
+
+    #[test]
+    fn ecc_math_matches_purecrypto() {
+        let curve = curve_for(ecc_curve::NIST_P256).unwrap();
+        let to_point = |pk: &BoxedEcdsaPublicKey| {
+            let sec1 = pk.to_sec1();
+            curve.point(&sec1[1..33], &sec1[33..]).unwrap()
+        };
+        let a = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &scalar(1)).unwrap();
+        let b = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &scalar(2)).unwrap();
+        let pa = curve.mul_g(&BoxedUint::from_be_bytes(&scalar(1)));
+        assert_eq!(pa, to_point(&a.public_key()));
+        let pb = to_point(&b.public_key());
+        let sum = a.public_key().add(&b.public_key()).unwrap();
+        assert_eq!(curve.add(&pa, &pb), to_point(&sum));
+        assert_eq!(
+            curve.add(&pa, &pa),
+            curve.mul_g(&BoxedUint::from_u64(2).mul(&BoxedUint::from_be_bytes(&scalar(1))))
+        );
+        // [b]([a]G) agrees with ECDH's X coordinate.
+        let shared = curve.mul(&BoxedUint::from_be_bytes(&scalar(2)), &pa);
+        let ecdh = purecrypto::ec::BoxedEcdhPrivateKey::from_bytes(CurveId::P256, &scalar(2))
+            .unwrap()
+            .diffie_hellman(&a.public_key())
+            .unwrap();
+        assert_eq!(curve.x_bytes(&shared, 32).unwrap(), ecdh);
+        // [n]G is the identity; P + (-P) too.
+        assert!(curve.mul_g(curve.order()).is_infinity());
+        let n_minus_1 = curve.order().sub(&BoxedUint::from_u64(1));
+        assert!(
+            curve
+                .add(&curve.mul_g(&n_minus_1), &curve.generator())
+                .is_infinity()
+        );
+        // Off-curve and unreduced points are rejected.
+        assert!(curve.point(&[1; 32], &[2; 32]).is_none());
+        assert!(curve.point(&[0xFF; 32], &[0xFF; 32]).is_none());
+    }
+
+    /// Signs as the TPM's EC-Schnorr, with nonce `k`.
+    fn schnorr_sign(d: &BoxedUint, k: &[u8], digest: &[u8]) -> Signature {
+        let curve = curve_for(ecc_curve::NIST_P256).unwrap();
+        let n = curve.order();
+        let rx = curve
+            .x_bytes(&curve.mul_g(&BoxedUint::from_be_bytes(k)), 32)
+            .unwrap();
+        let r = hash(Alg::SHA256, &[rx.as_slice(), digest].concat()).unwrap();
+        let rr = BoxedUint::from_be_bytes(&r).reduce(n);
+        let s = rr.mul(d).add(&BoxedUint::from_be_bytes(k)).reduce(n);
+        Signature::EcSchnorr {
+            hash: Alg::SHA256,
+            r: Buffer(r),
+            s: Buffer(s.to_be_bytes(32)),
+        }
+    }
+
+    #[test]
+    fn ecschnorr() {
+        let (public, d) = p256_key(&scalar(7));
+        let digest = hash(Alg::SHA256, b"schnorr").unwrap();
+        let sig = schnorr_sign(&d, &scalar(8), &digest);
+        verify_digest(&public, &digest, &sig).unwrap();
+        verify_signature(&public, b"schnorr", &sig).unwrap();
+        assert!(matches!(
+            verify_signature(&public, b"other", &sig),
+            Err(VerifyError::BadSignature)
+        ));
+        let Signature::EcSchnorr { hash: h, r, s } = &sig else {
+            unreachable!()
+        };
+        let mut bad = s.clone();
+        bad.0[31] ^= 1;
+        let tampered = Signature::EcSchnorr {
+            hash: *h,
+            r: r.clone(),
+            s: bad,
+        };
+        assert!(matches!(
+            verify_digest(&public, &digest, &tampered),
+            Err(VerifyError::BadSignature)
+        ));
+        let (other, _) = p256_key(&scalar(9));
+        assert!(matches!(
+            verify_digest(&other, &digest, &sig),
+            Err(VerifyError::BadSignature)
+        ));
+    }
+
+    #[test]
+    fn ecdaa() {
+        let curve = curve_for(ecc_curve::NIST_P256).unwrap();
+        let n = curve.order().clone();
+        let (public, d) = p256_key(&scalar(11));
+        let digest = hash(Alg::SHA256, b"anonymous").unwrap();
+        // The commit: nonce r, E = [r]G; basename P2, K = [d]P2, L = [r]P2.
+        let r = BoxedUint::from_be_bytes(&scalar(12));
+        let to_ecc = |p: &ecc_math::Point| {
+            let ecc_math::Point::Affine(x, y) = p else {
+                unreachable!()
+            };
+            EccPoint {
+                x: Buffer(x.to_be_bytes(32)),
+                y: Buffer(y.to_be_bytes(32)),
+            }
+        };
+        let e = to_ecc(&curve.mul_g(&r));
+        let p2 = (0u8..)
+            .find_map(|i| ecdaa_basename_point(Alg::SHA256, ecc_curve::NIST_P256, &[i]).ok())
+            .unwrap();
+        let p2_pt = curve.point(p2.x.as_slice(), p2.y.as_slice()).unwrap();
+        let k = to_ecc(&curve.mul(&d, &p2_pt));
+        let l = to_ecc(&curve.mul(&r, &p2_pt));
+        // The signature: random signatureR, T = H(signatureR || digest),
+        // s = r + T·d.
+        let nonce = scalar(13);
+        let t = BoxedUint::from_be_bytes(
+            &hash(Alg::SHA256, &[nonce.as_slice(), &digest].concat()).unwrap(),
+        )
+        .reduce(&n);
+        let s = t.mul(&d).add(&r).reduce(&n);
+        let sig = Signature::Ecdaa {
+            hash: Alg::SHA256,
+            r: Buffer(nonce),
+            s: Buffer(s.to_be_bytes(32)),
+        };
+        verify_ecdaa(&public, &digest, &sig, &e, None).unwrap();
+        verify_ecdaa(&public, &digest, &sig, &l, Some((&p2, &k))).unwrap();
+        assert!(matches!(
+            verify_ecdaa(&public, &digest, &sig, &l, None),
+            Err(VerifyError::BadSignature)
+        ));
+        let other = hash(Alg::SHA256, b"other").unwrap();
+        assert!(matches!(
+            verify_ecdaa(&public, &other, &sig, &e, None),
+            Err(VerifyError::BadSignature)
+        ));
+        assert!(matches!(
+            verify_digest(&public, &digest, &sig),
+            Err(VerifyError::Unsupported(_))
+        ));
+        let off = EccPoint {
+            x: Buffer(alloc::vec![1; 32]),
+            y: Buffer(alloc::vec![2; 32]),
+        };
+        assert!(matches!(
+            verify_ecdaa(&public, &digest, &sig, &off, None),
+            Err(VerifyError::NotOnCurve)
+        ));
+    }
+
+    #[test]
+    fn nv_digest_certify_checks() {
+        use crate::types::handles::Handle;
+        use crate::types::nv::{NvAttributes, NvPublic};
+        let nv = NvPublic::new(
+            Handle(0x0150_0021),
+            Alg::SHA256,
+            NvAttributes::AUTHREAD | NvAttributes::AUTHWRITE | NvAttributes::WRITTEN,
+            8,
+        );
+        let data = b"8 bytes!";
+        let (public, bytes, s) = signed(
+            Attested::NvDigest(NvDigestCertifyInfo {
+                index_name: Buffer(nv.name().unwrap()),
+                nv_digest: Buffer(hash(Alg::SHA256, data).unwrap()),
+            }),
+            b"d",
+        );
+        verify_nv_certify(&public, &bytes, &s, b"d", &nv, 0, data).unwrap();
+        assert!(matches!(
+            verify_nv_certify(&public, &bytes, &s, b"d", &nv, 0, b"8 bytes?"),
+            Err(VerifyError::NvContentsMismatch)
+        ));
+        assert!(matches!(
+            verify_nv_certify(&public, &bytes, &s, b"d", &nv, 1, data),
+            Err(VerifyError::NvContentsMismatch)
+        ));
+        let other = NvPublic::new(Handle(0x0150_0022), Alg::SHA256, nv.attributes, 8);
+        assert!(matches!(
+            verify_nv_certify(&public, &bytes, &s, b"d", &other, 0, data),
             Err(VerifyError::NameMismatch)
         ));
     }

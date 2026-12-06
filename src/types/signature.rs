@@ -7,9 +7,12 @@
 //!   what `TPM2_VerifySignature` consumes.
 //! * [`Ticket`] covers `TPMT_TK_HASHCHECK`, `TPMT_TK_VERIFIED` and
 //!   `TPMT_TK_CREATION`, which share one layout.
-//! * [`EccPoint`] is a `TPMS_ECC_POINT` (`TPM2_ECDH_ZGen` / `ECDH_KeyGen`).
+//! * [`EccPoint`] is a `TPMS_ECC_POINT` (`TPM2_ECDH_ZGen` / `ECDH_KeyGen`,
+//!   `TPM2_Commit`, `TPM2_EC_Ephemeral`, `TPM2_ZGen_2Phase`).
 //! * [`RsaDecryptScheme`] is a `TPMT_RSA_DECRYPT` (`TPM2_RSA_Encrypt` /
 //!   `RSA_Decrypt`).
+//! * [`KeyExchangeScheme`] is a `TPMI_ECC_KEY_EXCHANGE`
+//!   (`TPM2_ZGen_2Phase`).
 //!
 //! All of them marshal, and unmarshal strictly: an unknown selector or tag is
 //! rejected with [`Error::Malformed`].
@@ -461,6 +464,15 @@ pub struct EccPoint {
 }
 
 impl EccPoint {
+    /// Whether both coordinates are empty: the "no point" a TPM returns for
+    /// an output it did not compute (e.g. `K` and `L` of a `TPM2_Commit`
+    /// without `s2`), and what [`Default`] gives. It marshals as
+    /// `TPM2B_ECC_POINT` size 4, the form the TPM accepts for an absent
+    /// point.
+    pub fn is_empty(&self) -> bool {
+        self.x.is_empty() && self.y.is_empty()
+    }
+
     /// Emits the `TPM2B_ECC_POINT` form (size-prefixed).
     pub fn wrap_2b(&self, out: &mut Vec<u8>) -> Result<()> {
         marshal_tpm2b(&self.to_bytes(), out)
@@ -490,6 +502,52 @@ impl Unmarshal for EccPoint {
         Ok(EccPoint {
             x: Buffer::unmarshal(r)?,
             y: Buffer::unmarshal(r)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TPMI_ECC_KEY_EXCHANGE
+// ---------------------------------------------------------------------------
+
+/// `TPMI_ECC_KEY_EXCHANGE`: the two-phase key-exchange scheme of
+/// `TPM2_ZGen_2Phase` (Part 2, §11.2.3.1; Part 1, §C.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyExchangeScheme {
+    /// `TPM_ALG_ECDH`: two independent Diffie-Hellman products, one with the
+    /// static keys and one with the ephemeral keys (SP 800-56A C(2e, 2s)).
+    Ecdh,
+    /// `TPM_ALG_ECMQV`: the MQV primitive (SP 800-56A C(2e, 2s, ECC MQV)).
+    Ecmqv,
+    /// `TPM_ALG_SM2`: the SM2 key-exchange primitive (GM/T 0003.3).
+    Sm2,
+}
+
+impl KeyExchangeScheme {
+    /// The scheme selector.
+    pub const fn alg(&self) -> Alg {
+        match self {
+            KeyExchangeScheme::Ecdh => Alg::ECDH,
+            KeyExchangeScheme::Ecmqv => Alg::ECMQV,
+            KeyExchangeScheme::Sm2 => Alg::SM2,
+        }
+    }
+}
+
+impl Marshal for KeyExchangeScheme {
+    fn marshal(&self, out: &mut Vec<u8>) {
+        self.alg().marshal(out);
+    }
+}
+
+impl Unmarshal for KeyExchangeScheme {
+    fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(match Alg::unmarshal(r)? {
+            Alg::ECDH => KeyExchangeScheme::Ecdh,
+            Alg::ECMQV => KeyExchangeScheme::Ecmqv,
+            Alg::SM2 => KeyExchangeScheme::Sm2,
+            _ => return Err(Error::Malformed("unknown key-exchange scheme")),
         })
     }
 }
@@ -673,6 +731,20 @@ mod tests {
         bad[1] = 4;
         let mut r = Reader::new(&bad);
         assert!(EccPoint::unmarshal_2b(&mut r).is_ok());
+    }
+
+    #[test]
+    fn key_exchange_scheme() {
+        for s in [
+            KeyExchangeScheme::Ecdh,
+            KeyExchangeScheme::Ecmqv,
+            KeyExchangeScheme::Sm2,
+        ] {
+            rt(&s);
+        }
+        assert_eq!(KeyExchangeScheme::Ecmqv.to_bytes(), [0x00, 0x1D]);
+        let mut r = Reader::new(&[0x00, 0x18]);
+        assert!(KeyExchangeScheme::unmarshal(&mut r).is_err());
     }
 
     #[test]
