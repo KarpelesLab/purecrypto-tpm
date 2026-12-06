@@ -419,6 +419,21 @@ fn command_audit_digest_matches_host() {
         .expect("start tracking");
     let t = tpm.command_audit_tracker().unwrap();
     assert_eq!(t.digest(), None);
+    // The TPM agrees that its digest is cleared.
+    let report = command_report(&mut tpm, &ak);
+    match &report.attested {
+        Attested::CommandAudit(a) => assert!(a.audit_digest.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    let t = tpm.command_audit_tracker().unwrap();
+    t.check_attestation(&report).expect("cleared at start");
+    // Re-selecting the current algorithm is just another audited command.
+    tpm.set_command_code_audit_status(Handle(rh::OWNER), Alg::SHA256, &[], &[], &mut pw())
+        .unwrap();
+    let report = command_report(&mut tpm, &ak);
+    let t = tpm.command_audit_tracker().unwrap();
+    t.check_attestation(&report)
+        .expect("same-algorithm SetCommandCodeAuditStatus");
     assert!(
         t.is_audited(0x0000_0140),
         "SetCommandCodeAuditStatus is always audited"

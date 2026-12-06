@@ -300,8 +300,9 @@ impl<T: Transport> Tpm<T> {
     ///
     /// * `auth_handle` — `TPM_RH_OWNER` or `TPM_RH_PLATFORM`, authorized by
     ///   `auth`.
-    /// * `audit_alg` — a hash to switch the audit digest to (which clears
-    ///   the digest), or [`Alg::NULL`] to leave it unchanged.
+    /// * `audit_alg` — a hash to switch the audit digest to (a different
+    ///   algorithm clears the digest; re-selecting the current one does not,
+    ///   at least on libtpms/swtpm), or [`Alg::NULL`] to leave it unchanged.
     /// * `set_list` / `clear_list` — command codes to start / stop auditing.
     ///   They must be empty when `audit_alg` is not [`Alg::NULL`] (the TPM
     ///   cannot change both at once). `TPM2_SetCommandCodeAuditStatus` itself
@@ -341,9 +342,15 @@ impl<T: Transport> Tpm<T> {
         )?;
         if let Some(t) = self.command_audit_mut() {
             if audit_alg != Alg::NULL {
-                // The TPM clears the digest (and skips auditing this command).
-                t.alg = audit_alg;
-                t.reset();
+                if audit_alg != t.alg {
+                    // A new algorithm clears the digest (and the TPM skips
+                    // auditing this command, so drop what `run` added).
+                    t.alg = audit_alg;
+                    t.reset();
+                }
+                // Re-selecting the current algorithm is an ordinary audited
+                // command that leaves the digest alone (as libtpms/swtpm
+                // behaves), already extended by `run`.
             } else {
                 t.set_audited(set_list.iter().copied(), true);
                 t.set_audited(clear_list.iter().copied(), false);
@@ -406,12 +413,15 @@ impl<T: Transport> Tpm<T> {
 
     /// Puts the TPM's command-audit digest into its cleared state and starts
     /// tracking it: reads the audit list, installs a matching
-    /// [`CommandAuditTracker`], then sets the audit algorithm to `audit_alg`
-    /// with `TPM2_SetCommandCodeAuditStatus` (authorized through
-    /// `auth_handle` / `auth`, see
-    /// [`set_command_code_audit_status`](Self::set_command_code_audit_status)),
-    /// which clears the digest even when the algorithm is unchanged (Part 3,
-    /// §21.2). On failure the previous tracker is put back.
+    /// [`CommandAuditTracker`], then changes the audit algorithm with
+    /// `TPM2_SetCommandCodeAuditStatus` (authorized through `auth_handle` /
+    /// `auth`, see
+    /// [`set_command_code_audit_status`](Self::set_command_code_audit_status))
+    /// — first to some other supported hash, then to `audit_alg` — since only
+    /// a *change* of algorithm is guaranteed to clear the digest (Part 3,
+    /// §21.2). `auth` is used for both commands, so it must be reusable (a
+    /// password, or a session with `continueSession`). On failure the
+    /// previous tracker is put back.
     ///
     /// Note that this resets the TPM-wide command-audit log.
     pub fn start_command_audit_tracking(
@@ -421,16 +431,49 @@ impl<T: Transport> Tpm<T> {
         auth: &mut Auth<'_>,
     ) -> Result<()> {
         // Install the tracker first, so it sees everything from the clearing
-        // command on (reading the list may itself be audited).
+        // commands on (reading the list may itself be audited).
         let commands = self.audited_commands()?;
         let previous = self
             .command_audit
             .replace(CommandAuditTracker::new(audit_alg, commands)?);
-        let r = self.set_command_code_audit_status(auth_handle, audit_alg, &[], &[], auth);
+        let r = self.clear_command_audit(auth_handle, audit_alg, auth);
         if r.is_err() {
             self.command_audit = previous;
         }
         r
+    }
+
+    /// Switches the audit algorithm to a different hash the TPM accepts and
+    /// then to `audit_alg`, which leaves the digest cleared.
+    fn clear_command_audit(
+        &mut self,
+        auth_handle: Handle,
+        audit_alg: Alg,
+        auth: &mut Auth<'_>,
+    ) -> Result<()> {
+        let mut hopped = false;
+        let mut last_err = Error::Usage("no other hash algorithm to switch through");
+        for other in [Alg::SHA1, Alg::SHA384, Alg::SHA512, Alg::SHA256] {
+            if other == audit_alg {
+                continue;
+            }
+            match self.set_command_code_audit_status(auth_handle, other, &[], &[], auth) {
+                Ok(()) => {
+                    hopped = true;
+                    break;
+                }
+                // An algorithm the TPM does not implement (TPM_RC_HASH /
+                // TPM_RC_VALUE): try the next one.
+                Err(Error::Tpm(rc)) if matches!(rc.base().raw(), 0x083 | 0x084) => {
+                    last_err = Error::Tpm(rc);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !hopped {
+            return Err(last_err);
+        }
+        self.set_command_code_audit_status(auth_handle, audit_alg, &[], &[], auth)
     }
 
     fn command_audit_mut(&mut self) -> Option<&mut CommandAuditTracker> {
