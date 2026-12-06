@@ -43,6 +43,11 @@ jobs:
       - name: Test
         run: cargo test --all-features
 
+      # The no_std core's unit tests and doctests; simulator test binaries
+      # compile to nothing without the `simulator` feature.
+      - name: Test (no default features)
+        run: cargo test --no-default-features
+
   swtpm:
     name: Integration vs swtpm
     runs-on: ubuntu-latest

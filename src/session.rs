@@ -268,15 +268,20 @@ impl TryFrom<&Public> for SaltKey {
     /// [`CreatePrimaryResult::public_area`]:
     ///
     /// ```no_run
-    /// # fn f(tpm: &mut purecrypto_tpm::Tpm<purecrypto_tpm::transport::SimulatorTransport>,
-    /// #      srk: purecrypto_tpm::types::handles::Handle) -> purecrypto_tpm::Result<()> {
+    /// # use purecrypto::rng::{CryptoRng, RngCore};
+    /// # fn f<T: purecrypto_tpm::transport::Transport>(tpm: &mut purecrypto_tpm::Tpm<T>,
+    /// #      srk: purecrypto_tpm::types::handles::Handle,
+    /// #      rng: &mut (impl RngCore + CryptoRng)) -> purecrypto_tpm::Result<()> {
     /// use purecrypto_tpm::session::{SaltKey, SessionOptions};
     /// use purecrypto_tpm::types::constants::Alg;
     ///
     /// let rp = tpm.read_public(srk)?;
     /// let key = SaltKey::try_from(&rp.public_area()?)?;
-    /// let s = tpm.start_session(&SessionOptions::new(Alg::SHA256)
-    ///     .salted(srk, rp.name.as_slice(), &key))?;
+    /// // `start_session` (std) does the same with the OS CSPRNG.
+    /// let s = tpm.start_session_with_rng(
+    ///     &SessionOptions::new(Alg::SHA256).salted(srk, rp.name.as_slice(), &key),
+    ///     rng,
+    /// )?;
     /// # let _ = s; Ok(()) }
     /// ```
     ///

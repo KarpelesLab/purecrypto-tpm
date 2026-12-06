@@ -9,6 +9,8 @@
 //! `tests/common/mod.rs`. Every test flushes what it loads, and PCR 16 is
 //! reset before and after the tests that use it.
 
+#![cfg(feature = "simulator")]
+
 mod common;
 
 use std::cell::RefCell;

@@ -39,7 +39,8 @@
 //!
 //! # Not covered
 //!
-//! `TPM2_NV_Certify` (owned by the attestation commands).
+//! `TPM2_NV_Certify` lives with the attestation commands: see
+//! [`Tpm::nv_certify`].
 
 use alloc::vec::Vec;
 
