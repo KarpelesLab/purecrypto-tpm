@@ -57,3 +57,19 @@ required-features = ["device", "simulator"]
 [[example]]
 name = "seal_unseal"
 required-features = ["device", "simulator"]
+
+[[example]]
+name = "salted_session"
+required-features = ["device", "simulator"]
+
+[[example]]
+name = "quote"
+required-features = ["device", "simulator"]
+
+[[example]]
+name = "nv_counter"
+required-features = ["device", "simulator"]
+
+[[example]]
+name = "pcr_policy_seal"
+required-features = ["device", "simulator"]
