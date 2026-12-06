@@ -533,7 +533,7 @@ fn plan_sessions(
         }
     }
 
-    let override_auth = response_auth_override(code, params);
+    let override_auth = response_auth_override(code, handles, params);
     let mut hmac_keys = Vec::with_capacity(slots.len());
     let mut resp_hmac_keys = Vec::with_capacity(slots.len());
     let mut enc_keys = Vec::with_capacity(slots.len());
@@ -585,21 +585,36 @@ fn plan_sessions(
 /// the response (ms-tpm-20-ref `ComputeResponseHMAC` calls
 /// `EntityGetAuthValue` on the associated handle), and by then
 ///
-/// * `TPM2_HierarchyChangeAuth` (Part 3, §24.8) and `TPM2_NV_ChangeAuth`
-///   (Part 3, §31.15) have stored `newAuth`, the first (plaintext) parameter;
+/// * `TPM2_HierarchyChangeAuth` (Part 3, §24.8), `TPM2_NV_ChangeAuth`
+///   (Part 3, §31.15) and `TPM2_PCR_SetAuthValue` (Part 3, §22.7) have
+///   stored `newAuth` / `auth`, the first (plaintext) parameter;
 /// * `TPM2_NV_UndefineSpaceSpecial` (Part 3, §31.5) has deleted the index
 ///   and re-associated the session with `TPM_RH_NULL`, whose auth is empty
-///   (`SessionRemoveAssociationToHandle`).
+///   (`SessionRemoveAssociationToHandle`);
+/// * `TPM2_Clear` (Part 3, §24.6) authorized by `TPM_RH_LOCKOUT` has reset
+///   `lockoutAuth` to empty (`platformAuth` is untouched).
 ///
 /// `TPM2_ObjectChangeAuth` is not listed: it returns a re-wrapped private
 /// area and leaves the loaded object, and so its auth value, unchanged.
-fn response_auth_override(code: u32, params: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+/// Neither are the other administration commands: `TPM2_ChangeEPS` resets
+/// `endorsementAuth` but is authorized by the platform, and
+/// `TPM2_HierarchyControl`, `TPM2_SetPrimaryPolicy`, `TPM2_ChangePPS` and
+/// `TPM2_ClearControl` change no auth value (a policy session's response
+/// HMAC does not cover the policy).
+fn response_auth_override(
+    code: u32,
+    handles: &[Handle],
+    params: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
     match code {
-        cc::HIERARCHY_CHANGE_AUTH | cc::NV_CHANGE_AUTH => {
+        cc::HIERARCHY_CHANGE_AUTH | cc::NV_CHANGE_AUTH | cc::PCR_SET_AUTH_VALUE => {
             let (start, end) = first_tpm2b(params)?;
             Some(Zeroizing::new(params[start..end].to_vec()))
         }
         cc::NV_UNDEFINE_SPACE_SPECIAL => Some(Zeroizing::new(Vec::new())),
+        cc::CLEAR if handles.first() == Some(&Handle(rh::LOCKOUT)) => {
+            Some(Zeroizing::new(Vec::new()))
+        }
         _ => None,
     }
 }

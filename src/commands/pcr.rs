@@ -1,4 +1,7 @@
-//! PCR commands: read banks, extend, event and reset a PCR.
+//! PCR commands (Part 3, §22): read banks, extend, event and reset a PCR,
+//! and the platform administration of PCRs: bank allocation
+//! ([`Tpm::pcr_allocate`]) and group auth policies and values
+//! ([`Tpm::pcr_set_auth_policy`], [`Tpm::pcr_set_auth_value`]).
 
 use alloc::vec::Vec;
 
@@ -8,7 +11,8 @@ use crate::marshal::{Marshal, Reader, Unmarshal, marshal_tpm2b};
 use crate::session::permanent_name;
 use crate::tpm::{Auth, Tpm};
 use crate::transport::Transport;
-use crate::types::constants::{Alg, cc};
+use crate::types::capability::read_yes_no;
+use crate::types::constants::{Alg, cc, rh};
 use crate::types::handles::Handle;
 use crate::types::structures::{Buffer, PcrSelection, PcrSelectionList, read_digest_list};
 
@@ -102,6 +106,119 @@ impl<T: Transport> Tpm<T> {
         r.expect_end()?;
         Ok(digests)
     }
+
+    /// `TPM2_PCR_Allocate` (Part 3, §22.3): request a new PCR bank
+    /// allocation. `auth` authorizes `TPM_RH_PLATFORM`.
+    ///
+    /// `allocation` lists, per bank, the PCRs to allocate. Banks it does not
+    /// name keep their current allocation, so to drop a bank list it with an
+    /// all-zero bitmap. The new allocation is stored at once but only takes
+    /// effect at the next TPM Reset (`TPM2_Startup(CLEAR)` after
+    /// `TPM_Init`); until then the current banks stay in use, and after a
+    /// successful call the TPM refuses `TPM2_Shutdown(STATE)` with
+    /// `TPM_RC_TYPE`. Calling it again replaces the pending allocation, so
+    /// re-sending the current allocation (as read with
+    /// [`Tpm::pcr_allocation`]) cancels a change.
+    ///
+    /// A request the TPM cannot hold is not an error: it comes back with
+    /// [`PcrAllocateResult::allocation_success`] clear and the sizes saying
+    /// why. A request naming an unimplemented hash fails with `TPM_RC_PCR`
+    /// (or `TPM_RC_HASH`/`TPM_RC_VALUE`, depending on the TPM).
+    pub fn pcr_allocate(
+        &mut self,
+        allocation: &PcrSelectionList,
+        auth: &mut Auth<'_>,
+    ) -> Result<PcrAllocateResult> {
+        let platform = Handle(rh::PLATFORM);
+        let mut p = Vec::new();
+        allocation.marshal(&mut p);
+        let name = permanent_name(platform);
+        let resp = self.run(cc::PCR_ALLOCATE, &[platform], &[&name], &p, auth, 0)?;
+        let mut r = Reader::new(&resp.params);
+        let v = PcrAllocateResult::unmarshal(&mut r)?;
+        r.expect_end()?;
+        Ok(v)
+    }
+
+    /// `TPM2_PCR_SetAuthPolicy` (Part 3, §22.6): set the `authPolicy` of the
+    /// policy group `pcr` belongs to, so a policy session satisfying
+    /// `auth_policy` authorizes the PCRs of that group (e.g. for
+    /// [`Tpm::pcr_extend`]). `auth` authorizes `TPM_RH_PLATFORM`.
+    ///
+    /// `auth_policy` must be exactly `hash_alg`'s digest size; pass an empty
+    /// one with [`Alg::NULL`] to remove the policy. Only PCRs listed under
+    /// [`pt_pcr::POLICY`](crate::types::constants::pt_pcr::POLICY) in
+    /// [`Tpm::pcr_properties`] belong to a policy group (on the reference
+    /// implementation PCRs 20-22); others fail with `TPM_RC_VALUE`. The
+    /// policy is persistent until changed or until [`Tpm::change_pps`].
+    pub fn pcr_set_auth_policy(
+        &mut self,
+        auth_policy: &[u8],
+        hash_alg: Alg,
+        pcr: u32,
+        auth: &mut Auth<'_>,
+    ) -> Result<()> {
+        let platform = Handle(rh::PLATFORM);
+        let mut p = Vec::new();
+        marshal_tpm2b(auth_policy, &mut p).map_err(|_| Error::Usage("auth policy too long"))?;
+        hash_alg.marshal(&mut p);
+        pcr.marshal(&mut p); // TPMI_DH_PCR
+        let name = permanent_name(platform);
+        self.run(cc::PCR_SET_AUTH_POLICY, &[platform], &[&name], &p, auth, 0)?;
+        Ok(())
+    }
+
+    /// `TPM2_PCR_SetAuthValue` (Part 3, §22.7): set the auth value of the
+    /// authorization group `pcr` belongs to. `auth` authorizes `pcr` itself,
+    /// with the group's *current* auth value (empty by default).
+    ///
+    /// Only PCRs listed under
+    /// [`pt_pcr::AUTH`](crate::types::constants::pt_pcr::AUTH) in
+    /// [`Tpm::pcr_properties`] belong to an authorization group (on the
+    /// reference implementation PCRs 20-22); others fail with
+    /// `TPM_RC_VALUE`. The value lasts until the next TPM Reset or Restart.
+    /// With an HMAC session the response is authenticated with the *new*
+    /// value, which [`Tpm`] accounts for. Prefer a session with parameter
+    /// encryption, since `auth_value` otherwise travels in the clear.
+    pub fn pcr_set_auth_value(
+        &mut self,
+        pcr: u32,
+        auth_value: &[u8],
+        auth: &mut Auth<'_>,
+    ) -> Result<()> {
+        let handle = Handle(pcr);
+        let mut p = Vec::new();
+        marshal_tpm2b(auth_value, &mut p).map_err(|_| Error::Usage("auth value too long"))?;
+        let name = permanent_name(handle);
+        self.run(cc::PCR_SET_AUTH_VALUE, &[handle], &[&name], &p, auth, 0)?;
+        Ok(())
+    }
+}
+
+/// The outcome of `TPM2_PCR_Allocate` (Part 3, §22.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PcrAllocateResult {
+    /// `allocationSuccess`: the TPM accepted the allocation, which takes
+    /// effect at the next TPM Reset.
+    pub allocation_success: bool,
+    /// `maxPCR`: the number of PCRs in each allocated bank.
+    pub max_pcr: u32,
+    /// `sizeNeeded`: bytes of PCR storage the request needs.
+    pub size_needed: u32,
+    /// `sizeAvailable`: bytes of PCR storage the TPM has.
+    pub size_available: u32,
+}
+
+impl Unmarshal for PcrAllocateResult {
+    fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(PcrAllocateResult {
+            allocation_success: read_yes_no(r)?,
+            max_pcr: r.u32()?,
+            size_needed: r.u32()?,
+            size_available: r.u32()?,
+        })
+    }
 }
 
 /// The capacity of a `TPM2B_EVENT` buffer (Part 2, §10.4.7).
@@ -164,5 +281,24 @@ mod tests {
         assert!(read_digest_values(&mut Reader::new(&b[..b.len() - 1])).is_err());
         assert!(read_digest_values(&mut Reader::new(&[0, 0, 0, 1, 0x12, 0x34])).is_err());
         assert!(read_digest_values(&mut Reader::new(&[0xFF, 0xFF, 0xFF, 0xFF])).is_err());
+    }
+
+    #[test]
+    fn allocate_result_parses() {
+        let b = [1, 0, 0, 0, 24, 0, 0, 0x0F, 0x60, 0, 0, 0x0F, 0x60];
+        let mut r = Reader::new(&b);
+        let v = PcrAllocateResult::unmarshal(&mut r).unwrap();
+        assert!(r.is_empty());
+        assert!(v.allocation_success);
+        assert_eq!(
+            (v.max_pcr, v.size_needed, v.size_available),
+            (24, 3936, 3936)
+        );
+
+        // Truncated, and a TPMI_YES_NO other than 0/1.
+        assert!(PcrAllocateResult::unmarshal(&mut Reader::new(&b[..12])).is_err());
+        let mut bad = b;
+        bad[0] = 2;
+        assert!(PcrAllocateResult::unmarshal(&mut Reader::new(&bad)).is_err());
     }
 }

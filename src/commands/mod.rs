@@ -5,7 +5,8 @@
 //! [`session`] (start/flush authorization sessions), [`object`] (the
 //! create / load / unseal object lifecycle, `ReadPublic`, `ObjectChangeAuth`,
 //! `LoadExternal`), [`context`] (context save/load, persistence via
-//! `EvictControl`), [`hierarchy`] (`HierarchyChangeAuth`, `Clear`),
+//! `EvictControl`), [`hierarchy`] (hierarchy auth, policy, enables, seeds
+//! and `Clear`), [`admin`] (`PP_Commands`, `SetAlgorithmSet`),
 //! [`dictionary_attack`] (lockout reset and parameters), [`nv`] (NV index
 //! storage), [`policy`] (policy assertions on policy and trial sessions),
 //! [`sign`] (signing, verification, hashing, HMAC and sequences),
@@ -22,6 +23,7 @@ use crate::types::handles::Handle;
 use crate::types::signature::Ticket;
 use crate::types::structures::{Buffer, Public};
 
+pub mod admin;
 pub mod attest;
 pub mod audit;
 pub mod context;

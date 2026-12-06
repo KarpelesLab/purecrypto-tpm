@@ -1,8 +1,8 @@
 //! Startup, testing, randomness, capability, clock and hashing commands.
 //!
 //! Most of these are unauthenticated (`TPM_ST_NO_SESSIONS`);
-//! [`Tpm::clock_set`] takes a single authorization for the owner or platform
-//! hierarchy.
+//! [`Tpm::clock_set`] and [`Tpm::clock_rate_adjust`] take a single
+//! authorization for the owner or platform hierarchy.
 //!
 //! Besides the one-shot [`Tpm::get_capability`] (raw bytes) and
 //! [`Tpm::get_capability_decoded`] (a [`CapabilityPage`]), this module offers
@@ -157,6 +157,42 @@ impl Unmarshal for HashResult {
     }
 }
 
+/// `TPM_CLOCK_ADJUST` (Part 2, §6.8): the step [`Tpm::clock_rate_adjust`]
+/// applies to the clock rate. The step sizes are implementation-defined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ClockAdjust {
+    /// `TPM_CLOCK_COARSE_SLOWER` (-3).
+    CoarseSlower,
+    /// `TPM_CLOCK_MEDIUM_SLOWER` (-2).
+    MediumSlower,
+    /// `TPM_CLOCK_FINE_SLOWER` (-1).
+    FineSlower,
+    /// `TPM_CLOCK_NO_CHANGE` (0).
+    NoChange,
+    /// `TPM_CLOCK_FINE_FASTER` (1).
+    FineFaster,
+    /// `TPM_CLOCK_MEDIUM_FASTER` (2).
+    MediumFaster,
+    /// `TPM_CLOCK_COARSE_FASTER` (3).
+    CoarseFaster,
+}
+
+impl ClockAdjust {
+    /// The `TPM_CLOCK_ADJUST` value sent on the wire.
+    pub const fn raw(self) -> i8 {
+        match self {
+            ClockAdjust::CoarseSlower => -3,
+            ClockAdjust::MediumSlower => -2,
+            ClockAdjust::FineSlower => -1,
+            ClockAdjust::NoChange => 0,
+            ClockAdjust::FineFaster => 1,
+            ClockAdjust::MediumFaster => 2,
+            ClockAdjust::CoarseFaster => 3,
+        }
+    }
+}
+
 /// How many entries to request per `TPM2_GetCapability` page. The TPM caps
 /// this at whatever fits its response buffer (`MAX_CAP_*`), so asking for
 /// more than it can return is harmless.
@@ -258,6 +294,26 @@ impl<T: Transport> Tpm<T> {
         new_time.marshal(&mut p);
         let name = permanent_name(auth_handle);
         self.run(cc::CLOCK_SET, &[auth_handle], &[&name], &p, auth, 0)?;
+        Ok(())
+    }
+
+    /// `TPM2_ClockRateAdjust` (Part 3, §29.3): nudge the rate at which the
+    /// TPM's `clock` advances, to correct drift against an external time
+    /// source.
+    ///
+    /// `auth_handle` is `TPM_RH_OWNER` or `TPM_RH_PLATFORM`, authorized by
+    /// `auth`. Each call moves the rate one step of the given size; the TPM
+    /// caps the total adjustment, and steps beyond the cap are ignored. A
+    /// TPM Reset or Restart puts the rate back to nominal.
+    pub fn clock_rate_adjust(
+        &mut self,
+        auth_handle: Handle,
+        rate_adjust: ClockAdjust,
+        auth: &mut Auth<'_>,
+    ) -> Result<()> {
+        let p = [rate_adjust.raw() as u8]; // TPM_CLOCK_ADJUST, an INT8
+        let name = permanent_name(auth_handle);
+        self.run(cc::CLOCK_RATE_ADJUST, &[auth_handle], &[&name], &p, auth, 0)?;
         Ok(())
     }
 
