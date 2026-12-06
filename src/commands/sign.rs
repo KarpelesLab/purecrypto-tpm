@@ -6,7 +6,8 @@
 //!   and returns the hash-check ticket a *restricted* signing key needs.
 //! * The hash sequence commands ([`Tpm::hash_sequence_start`],
 //!   [`Tpm::sequence_update`], [`Tpm::sequence_complete`], §17) do the same
-//!   for data of any length.
+//!   for data of any length; [`Tpm::event_sequence_complete`] (§17.6)
+//!   finishes an event sequence by extending a PCR.
 //! * [`Tpm::hmac`] (§15.5) and [`Tpm::hmac_start`] (§17.2) compute an HMAC
 //!   with a loaded keyed-hash key, in one shot or as a sequence.
 //!
@@ -17,6 +18,7 @@
 
 use alloc::vec::Vec;
 
+use crate::commands::pcr::{TaggedDigest, read_digest_values};
 use crate::error::{Error, Result};
 use crate::marshal::{Marshal, Reader, Unmarshal, marshal_tpm2b};
 use crate::session::permanent_name;
@@ -43,6 +45,13 @@ pub struct TicketedDigest {
     /// The hash-check ticket.
     pub validation: Ticket,
 }
+
+/// The Name of a hash, HMAC or event sequence object, as bound into an HMAC
+/// session's `cpHash`: the Empty Buffer. A sequence has no public area to
+/// hash (its `nameAlg` is `TPM_ALG_NULL`), and unlike permanent handles its
+/// Name is not its handle value (Part 1, §16; the reference implementation's
+/// `EntityGetName` returns an empty Name for such an object).
+const SEQUENCE_NAME: &[u8] = &[];
 
 fn tpm2b(data: &[u8], out: &mut Vec<u8>, what: &'static str) -> Result<()> {
     marshal_tpm2b(data, out).map_err(|_| Error::Usage(what))
@@ -130,8 +139,9 @@ impl<T: Transport> Tpm<T> {
     /// `seq_auth` becomes the sequence's auth value, which
     /// [`sequence_update`](Tpm::sequence_update) and
     /// [`sequence_complete`](Tpm::sequence_complete) must present.
-    /// `TPM_ALG_NULL` starts an event sequence, which this crate does not
-    /// complete yet.
+    /// `TPM_ALG_NULL` starts an *event* sequence, which hashes with every
+    /// implemented algorithm and is finished by
+    /// [`event_sequence_complete`](Tpm::event_sequence_complete).
     pub fn hash_sequence_start(&mut self, seq_auth: &[u8], hash_alg: Alg) -> Result<Handle> {
         let mut p = Vec::new();
         tpm2b(seq_auth, &mut p, "sequence auth too long")?;
@@ -174,8 +184,14 @@ impl<T: Transport> Tpm<T> {
     ) -> Result<()> {
         let mut p = Vec::new();
         tpm2b(data, &mut p, "data too long")?;
-        let name = permanent_name(sequence);
-        self.run(cc::SEQUENCE_UPDATE, &[sequence], &[&name], &p, auth, 0)?;
+        self.run(
+            cc::SEQUENCE_UPDATE,
+            &[sequence],
+            &[SEQUENCE_NAME],
+            &p,
+            auth,
+            0,
+        )?;
         Ok(())
     }
 
@@ -195,9 +211,53 @@ impl<T: Transport> Tpm<T> {
         let mut p = Vec::new();
         tpm2b(data, &mut p, "data too long")?;
         hierarchy.marshal(&mut p);
-        let name = permanent_name(sequence);
-        let resp = self.run(cc::SEQUENCE_COMPLETE, &[sequence], &[&name], &p, auth, 0)?;
+        let resp = self.run(
+            cc::SEQUENCE_COMPLETE,
+            &[sequence],
+            &[SEQUENCE_NAME],
+            &p,
+            auth,
+            0,
+        )?;
         read_ticketed_digest(&resp.params)
+    }
+
+    /// `TPM2_EventSequenceComplete` (Part 3, §17.6): add the final `data`
+    /// (may be empty) to the event sequence `sequence` (one started by
+    /// [`hash_sequence_start`](Tpm::hash_sequence_start) with
+    /// `TPM_ALG_NULL`), extend the resulting digests into `pcr`, and return
+    /// one digest per hash algorithm the TPM implements. The sequence
+    /// object is flushed.
+    ///
+    /// Each allocated PCR bank of `pcr` is extended with the digest of its
+    /// algorithm. `pcr` may be `TPM_RH_NULL` to only compute the digests.
+    ///
+    /// Two handles need authorization, in this order: `pcr` (its auth value,
+    /// usually empty) and `sequence` (the `seq_auth` given at start). `auth`
+    /// carries both, normally as an [`Auth::Multi`] of two
+    /// [`AuthEntry`](crate::AuthEntry) items.
+    pub fn event_sequence_complete(
+        &mut self,
+        pcr: Handle,
+        sequence: Handle,
+        data: &[u8],
+        auth: &mut Auth<'_>,
+    ) -> Result<Vec<TaggedDigest>> {
+        let mut p = Vec::new();
+        tpm2b(data, &mut p, "data too long")?;
+        let pcr_name = permanent_name(pcr);
+        let resp = self.run(
+            cc::EVENT_SEQUENCE_COMPLETE,
+            &[pcr, sequence],
+            &[&pcr_name, SEQUENCE_NAME],
+            &p,
+            auth,
+            0,
+        )?;
+        let mut r = Reader::new(&resp.params);
+        let digests = read_digest_values(&mut r)?;
+        r.expect_end()?;
+        Ok(digests)
     }
 
     /// `TPM2_HMAC` (Part 3, §15.5): HMAC `data` (at most one
