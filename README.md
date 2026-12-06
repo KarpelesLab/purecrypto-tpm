@@ -491,18 +491,35 @@ PRs and publishes to crates.io.
 
 ### Fuzzing
 
-Everything that parses TPM responses (the `marshal::Reader`, every
-`Unmarshal` impl, capability decoding, and the response unframer behind the
-commands) has [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets in
+Everything that parses TPM output has
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets in
 [`fuzz/`](fuzz). It is a separate package with its own `[workspace]`, so normal
-builds, CI and `cargo publish` ignore it. It needs a nightly toolchain:
+builds, CI and `cargo publish` ignore it. The targets:
+
+| Target | Covers |
+|---|---|
+| `unmarshal` | the `marshal::Reader` and every `Unmarshal` impl (public and sensitive areas, NV public, contexts, attestations, signatures, tickets, ECC points, scheme unions) plus the `unmarshal_2b` readers, checking that each parse re-marshals to the bytes it consumed |
+| `capability` | `TPM2_GetCapability` page and union decoding |
+| `structures` | the `from_bytes` parsers and the host logic on parsed values: Names, templates, NV indices, salt keys, the audit-attestation checks; and the X.509 `partialCertificate` builder |
+| `keys` | host-side crypto over keys a TPM returned: `verify::*` (signatures, quotes, certify, NV certify, time, ECDAA), salt encryption, credential and import-blob wrapping |
+| `response` | `Tpm::run`'s response unframing and the reply parsing of the misc, PCR, capability, clock, hierarchy, dictionary-attack, admin, audit, context and session-start commands, through a transport that replays response frames from the input |
+| `response_objects` | the same for the object, NV, credential, duplication, sign/hash/HMAC, attestation (including `CertifyX509` certificate assembly) and crypto commands |
+| `response_policy` | the same for the policy commands, auth tickets included |
+| `response_sessions` | the response authorization area with HMAC and policy sessions: HMAC verification, the nonce chain, parameter decryption (AES-CFB and XOR) and the audit digests, against a fake TPM that computes valid response HMACs so the paths behind the check are reached |
+
+It needs a nightly toolchain:
 
 ```sh
 cargo install cargo-fuzz
 cd fuzz
-cargo +nightly fuzz list                      # unmarshal, capability, response
-cargo +nightly fuzz run response -- -max_total_time=300 -malloc_limit_mb=64
+cargo +nightly fuzz list
+cargo +nightly fuzz run response_sessions -- -max_total_time=300 -malloc_limit_mb=64
 ```
+
+Real TPM responses make good seeds for the `response*` targets: each input is
+`which, flags, n, extra[n]` followed by response frames (cut by their own size
+field), so a recorded response prefixed with the command's selector byte and
+two zero bytes is a valid seed.
 
 ## License
 

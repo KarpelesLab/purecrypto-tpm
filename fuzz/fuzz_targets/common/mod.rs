@@ -58,11 +58,10 @@ impl<'a> Script<'a> {
 impl Transport for Script<'_> {
     fn transmit(&mut self, _command: &[u8]) -> Result<Vec<u8>> {
         self.sent += 1;
-        // A runaway loop shows up as a libFuzzer timeout; this bound only
-        // keeps a slow-but-finite one from dominating the run.
-        if self.sent > 100_000 {
-            return Err(Error::Transport(String::from("script: too many commands")));
-        }
+        // No method needs anywhere near this many commands (the largest,
+        // a 64 KiB NV read in minimal chunks, takes a few hundred): more
+        // means a loop that only an I/O error would stop.
+        assert!(self.sent <= 5_000, "runaway command loop");
         self.next_frame()
             .map(<[u8]>::to_vec)
             .ok_or_else(|| Error::Transport(String::from("script: no response")))
