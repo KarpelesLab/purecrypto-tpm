@@ -38,6 +38,9 @@
 //!   attestations against a key's public area.
 //! * [`credential`]: `MakeCredential` for a credential issuer, and import
 //!   blobs that wrap an externally generated key to a TPM storage parent.
+//! * [`x509`]: builds the partial certificate `TPM2_CertifyX509` takes; the
+//!   result's [`certificate`](commands::attest::CertifyX509Result::certificate)
+//!   is the finished DER X.509 certificate.
 //!
 //! # Status
 //!

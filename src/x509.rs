@@ -403,8 +403,9 @@ pub struct PartialCertificate {
 }
 
 impl PartialCertificate {
-    /// A builder; `issuer`, `validity`, `subject` and at least one extension
-    /// are required.
+    /// A builder; `issuer`, `validity`, `subject` and a `keyUsage`
+    /// extension are required (the TPM rejects a partial certificate
+    /// without `keyUsage`).
     pub fn builder() -> PartialCertificateBuilder {
         PartialCertificateBuilder::default()
     }
@@ -579,8 +580,9 @@ impl PartialCertificateBuilder {
         if not_before > not_after {
             return Err(Error::Usage("notBefore is after notAfter"));
         }
-        if self.extensions.is_empty() {
-            return Err(Error::Usage("CertifyX509 needs at least one extension"));
+        let key_usage = der::encode_oid_arcs(oid::KEY_USAGE);
+        if !self.extensions.iter().any(|(o, _)| *o == key_usage) {
+            return Err(Error::Usage("CertifyX509 needs a keyUsage extension"));
         }
         let validity = der::encode_sequence(&cat(&[&not_before.to_der(), &not_after.to_der()]));
         let exts: Vec<u8> = self
@@ -824,7 +826,11 @@ mod tests {
         );
 
         // CA with a path length.
-        let ca = base().basic_constraints(true, Some(0)).build().unwrap();
+        let ca = base()
+            .key_usage(KeyUsage::KEY_CERT_SIGN)
+            .basic_constraints(true, Some(0))
+            .build()
+            .unwrap();
         let bc = hex("30120603551d130101ff04083006 0101ff020100"
             .replace(' ', "")
             .as_str());
@@ -835,6 +841,17 @@ mod tests {
     fn partial_certificate_errors() {
         let ku = KeyUsage::DIGITAL_SIGNATURE;
         assert!(base().build().is_err(), "no extensions");
+        assert!(
+            base().basic_constraints(false, None).build().is_err(),
+            "no keyUsage"
+        );
+        // keyUsage through the raw escape hatch counts.
+        assert!(
+            base()
+                .extension(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x07, 0x80])
+                .build()
+                .is_ok()
+        );
         assert!(
             PartialCertificate::builder()
                 .validity(
