@@ -12,6 +12,12 @@
 //! * [`verify_quote`] checks a `TPM2_Quote`: the signature over the
 //!   attestation, the freshness nonce, the PCR selection and the PCR digest
 //!   recomputed from expected PCR values ([`pcr_digest`]).
+//! * [`verify_certify`], [`verify_nv_certify`] and [`verify_time`] check a
+//!   `TPM2_Certify`, `TPM2_NV_Certify` or `TPM2_GetTime` result: the
+//!   signature, the nonce, the attestation type and (for the certifications)
+//!   the certified Name and contents. [`verify_attestation`] does the
+//!   type-independent part for any other attestation (e.g. the audit
+//!   digests).
 //!
 //! What these functions do **not** decide is whether the key deserves trust.
 //! For attestation the key must be a restricted signing key (an AK) that you
@@ -38,9 +44,10 @@ use purecrypto::rsa::{BoxedRsaPublicKey, Pkcs1Digest};
 
 use crate::crypto;
 use crate::error::Error;
-use crate::types::attest::Attest;
+use crate::types::attest::{Attest, Attested};
 use crate::types::attributes::ObjectAttributes;
 use crate::types::constants::Alg;
+use crate::types::nv::NvPublic;
 use crate::types::signature::Signature;
 use crate::types::structures::{EccPublicKey, PcrSelectionList, Public, RsaPublicKey, ecc_curve};
 
@@ -66,6 +73,11 @@ pub enum VerifyError {
     PcrSelectionMismatch,
     /// The quote's `pcrDigest` does not match the expected PCR values.
     PcrDigestMismatch,
+    /// The certified object or NV index is not the expected one (its Name
+    /// differs).
+    NameMismatch,
+    /// The certified NV range (offset or contents) is not the expected one.
+    NvContentsMismatch,
     /// The attestation or a key could not be parsed.
     Malformed(Error),
 }
@@ -81,6 +93,8 @@ impl fmt::Display for VerifyError {
             VerifyError::NonceMismatch => f.write_str("attestation nonce mismatch"),
             VerifyError::PcrSelectionMismatch => f.write_str("quoted PCR selection mismatch"),
             VerifyError::PcrDigestMismatch => f.write_str("quoted PCR digest mismatch"),
+            VerifyError::NameMismatch => f.write_str("certified Name mismatch"),
+            VerifyError::NvContentsMismatch => f.write_str("certified NV contents mismatch"),
             VerifyError::Malformed(e) => write!(f, "malformed input: {e}"),
         }
     }
@@ -202,12 +216,8 @@ pub fn verify_quote<V: AsRef<[u8]>>(
     expected_pcrs: &PcrSelectionList,
     pcr_values: &[V],
 ) -> Result<Attest> {
-    verify_signature(public, attest_bytes, signature)?;
-    let attest = Attest::from_bytes(attest_bytes)?;
+    let attest = verify_attestation(public, attest_bytes, signature, nonce)?;
     let quote = attest.quote().ok_or(VerifyError::WrongAttestType)?;
-    if !ct_eq(attest.extra_data.as_slice(), nonce) {
-        return Err(VerifyError::NonceMismatch);
-    }
     let selected = selected_pcrs(&quote.pcr_select);
     if selected != selected_pcrs(expected_pcrs) || selected.len() != pcr_values.len() {
         return Err(VerifyError::PcrSelectionMismatch);
@@ -218,6 +228,154 @@ pub fn verify_quote<V: AsRef<[u8]>>(
         .ok_or(VerifyError::Unsupported("NULL signature"))?;
     if pcr_digest(alg, pcr_values)? != quote.pcr_digest.as_slice() {
         return Err(VerifyError::PcrDigestMismatch);
+    }
+    Ok(attest)
+}
+
+/// Verifies any signed attestation and returns the parsed body: checks that
+/// `signature` is valid over `attest_bytes` for the key `public`, that the
+/// bytes are a well-formed `TPMS_ATTEST` (magic `TPM_GENERATED_VALUE`,
+/// Part 2, §10.12.12), and that its `extraData` equals `nonce`.
+///
+/// The type-specific checks are the caller's; [`verify_quote`],
+/// [`verify_certify`], [`verify_nv_certify`] and [`verify_time`] add them for
+/// their attestation types. Use this directly for, e.g., the
+/// `TPM2_GetCommandAuditDigest` / `TPM2_GetSessionAuditDigest` results.
+pub fn verify_attestation(
+    public: &Public,
+    attest_bytes: &[u8],
+    signature: &Signature,
+    nonce: &[u8],
+) -> Result<Attest> {
+    verify_signature(public, attest_bytes, signature)?;
+    let attest = Attest::from_bytes(attest_bytes)?;
+    if !ct_eq(attest.extra_data.as_slice(), nonce) {
+        return Err(VerifyError::NonceMismatch);
+    }
+    Ok(attest)
+}
+
+/// The entity an attestation is expected to name, for [`verify_certify`] and
+/// [`verify_nv_certify`]: a Name, or a public area from which it is computed
+/// (`nameAlg || H(public)`, Part 1, §16).
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum ExpectedName<'a> {
+    /// The Name itself (e.g. [`CreatePrimaryResult::name`] or
+    /// [`NvIndex::name`]).
+    ///
+    /// [`CreatePrimaryResult::name`]: crate::commands::CreatePrimaryResult::name
+    /// [`NvIndex::name`]: crate::types::nv::NvIndex::name
+    Name(&'a [u8]),
+    /// An object's public area.
+    Public(&'a Public),
+    /// An NV index's public area. Its attributes must reflect the index's
+    /// state when it was certified (in particular `WRITTEN`), since they are
+    /// part of the Name.
+    Nv(&'a NvPublic),
+}
+
+impl ExpectedName<'_> {
+    fn name(&self) -> Result<Vec<u8>> {
+        Ok(match self {
+            ExpectedName::Name(n) => n.to_vec(),
+            ExpectedName::Public(p) => p.name()?.0,
+            ExpectedName::Nv(p) => p.name()?,
+        })
+    }
+}
+
+impl<'a> From<&'a [u8]> for ExpectedName<'a> {
+    fn from(name: &'a [u8]) -> Self {
+        ExpectedName::Name(name)
+    }
+}
+
+impl<'a> From<&'a Public> for ExpectedName<'a> {
+    fn from(public: &'a Public) -> Self {
+        ExpectedName::Public(public)
+    }
+}
+
+impl<'a> From<&'a NvPublic> for ExpectedName<'a> {
+    fn from(public: &'a NvPublic) -> Self {
+        ExpectedName::Nv(public)
+    }
+}
+
+/// Verifies a `TPM2_Certify` result (Part 3, §18.2) and returns the parsed
+/// attestation.
+///
+/// Checks [`verify_attestation`] (signature, structure, nonce), that it is a
+/// certify attestation (`TPM_ST_ATTEST_CERTIFY`), and that the certified
+/// object's Name is `expected`. A matching Name binds the certified object's
+/// whole public area (key, attributes, policy) to the signer.
+///
+/// As with quotes, this proves something only if `public` is a key you
+/// already trust as an attestation key; see the [module documentation](self).
+pub fn verify_certify<'a>(
+    public: &Public,
+    attest_bytes: &[u8],
+    signature: &Signature,
+    nonce: &[u8],
+    expected: impl Into<ExpectedName<'a>>,
+) -> Result<Attest> {
+    let attest = verify_attestation(public, attest_bytes, signature, nonce)?;
+    let Attested::Certify(info) = &attest.attested else {
+        return Err(VerifyError::WrongAttestType);
+    };
+    if info.name.as_slice() != expected.into().name()?.as_slice() {
+        return Err(VerifyError::NameMismatch);
+    }
+    Ok(attest)
+}
+
+/// Verifies a `TPM2_NV_Certify` result (Part 3, §31.16) and returns the
+/// parsed attestation.
+///
+/// Checks [`verify_attestation`] (signature, structure, nonce), that it is
+/// an NV attestation (`TPM_ST_ATTEST_NV`), that the index's Name is
+/// `expected_index`, and that the certified range starts at `offset` and
+/// holds exactly `contents`.
+///
+/// A digest-form NV certification (`TPM_ST_ATTEST_NV_DIGEST`, produced when
+/// `size` and `offset` are both zero) is rejected as
+/// [`VerifyError::WrongAttestType`]; check it with [`verify_attestation`].
+pub fn verify_nv_certify<'a>(
+    public: &Public,
+    attest_bytes: &[u8],
+    signature: &Signature,
+    nonce: &[u8],
+    expected_index: impl Into<ExpectedName<'a>>,
+    offset: u16,
+    contents: &[u8],
+) -> Result<Attest> {
+    let attest = verify_attestation(public, attest_bytes, signature, nonce)?;
+    let Attested::Nv(info) = &attest.attested else {
+        return Err(VerifyError::WrongAttestType);
+    };
+    if info.index_name.as_slice() != expected_index.into().name()?.as_slice() {
+        return Err(VerifyError::NameMismatch);
+    }
+    if info.offset != offset || info.nv_contents.as_slice() != contents {
+        return Err(VerifyError::NvContentsMismatch);
+    }
+    Ok(attest)
+}
+
+/// Verifies a `TPM2_GetTime` result (Part 3, §18.7) and returns the parsed
+/// attestation: [`verify_attestation`] (signature, structure, nonce) plus a
+/// check that it is a time attestation (`TPM_ST_ATTEST_TIME`). The time
+/// values are in its [`Attested::Time`] body.
+pub fn verify_time(
+    public: &Public,
+    attest_bytes: &[u8],
+    signature: &Signature,
+    nonce: &[u8],
+) -> Result<Attest> {
+    let attest = verify_attestation(public, attest_bytes, signature, nonce)?;
+    if !matches!(attest.attested, Attested::Time(_)) {
+        return Err(VerifyError::WrongAttestType);
     }
     Ok(attest)
 }
@@ -420,7 +578,7 @@ fn ecdsa_verify(key: &EccPublicKey<'_>, digest: &[u8], r: &[u8], s: &[u8]) -> Re
 mod tests {
     use super::*;
     use crate::marshal::Marshal;
-    use crate::types::attest::{Attested, ClockInfo, QuoteInfo};
+    use crate::types::attest::{CertifyInfo, ClockInfo, NvCertifyInfo, QuoteInfo, TimeAttestInfo};
     use crate::types::structures::{Buffer, PcrSelection, PublicId};
     use purecrypto::ec::BoxedEcdsaPrivateKey;
     use purecrypto::rng::OsRng;
@@ -551,6 +709,110 @@ mod tests {
         };
         verify_hmac(key, b"data", &s).unwrap();
         assert!(verify_hmac(b"other", b"data", &s).is_err());
+    }
+
+    /// Signs `attested` (with `nonce` as extraData) with a fresh P-256 key.
+    fn signed(attested: Attested, nonce: &[u8]) -> (Public, Vec<u8>, Signature) {
+        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+        let attest = Attest {
+            qualified_signer: Buffer::empty(),
+            extra_data: Buffer::from(nonce),
+            clock_info: ClockInfo::default(),
+            firmware_version: 0,
+            attested,
+        };
+        let bytes = attest.to_bytes();
+        let sig = sk.sign::<Sha256>(&bytes).unwrap();
+        let s = Signature::Ecdsa {
+            hash: Alg::SHA256,
+            r: Buffer(sig.r_bytes(CurveId::P256)),
+            s: Buffer(sig.s_bytes(CurveId::P256)),
+        };
+        (ecc_public(&sk), bytes, s)
+    }
+
+    #[test]
+    fn certify_checks() {
+        let object = Public::ecc_signing(Alg::SHA256);
+        let name = object.name().unwrap();
+        let (public, bytes, s) = signed(
+            Attested::Certify(CertifyInfo {
+                name: name.clone(),
+                qualified_name: Buffer(alloc::vec![0x00, 0x0B, 9, 9]),
+            }),
+            b"n",
+        );
+        verify_certify(&public, &bytes, &s, b"n", name.as_slice()).unwrap();
+        verify_certify(&public, &bytes, &s, b"n", &object).unwrap();
+        assert!(matches!(
+            verify_certify(&public, &bytes, &s, b"n", &Public::rsa_signing(Alg::SHA256)),
+            Err(VerifyError::NameMismatch)
+        ));
+        assert!(matches!(
+            verify_certify(&public, &bytes, &s, b"m", &object),
+            Err(VerifyError::NonceMismatch)
+        ));
+        assert!(matches!(
+            verify_time(&public, &bytes, &s, b"n"),
+            Err(VerifyError::WrongAttestType)
+        ));
+        assert!(matches!(
+            verify_certify(&object, &bytes, &s, b"n", &object),
+            Err(VerifyError::KeyMismatch(_) | VerifyError::BadSignature)
+        ));
+    }
+
+    #[test]
+    fn nv_certify_checks() {
+        use crate::types::handles::Handle;
+        use crate::types::nv::{NvAttributes, NvPublic};
+        let nv = NvPublic::new(
+            Handle(0x0150_0020),
+            Alg::SHA256,
+            NvAttributes::AUTHREAD | NvAttributes::AUTHWRITE | NvAttributes::WRITTEN,
+            16,
+        );
+        let (public, bytes, s) = signed(
+            Attested::Nv(NvCertifyInfo {
+                index_name: Buffer(nv.name().unwrap()),
+                offset: 2,
+                nv_contents: Buffer::from(&b"abcd"[..]),
+            }),
+            b"",
+        );
+        verify_nv_certify(&public, &bytes, &s, b"", &nv, 2, b"abcd").unwrap();
+        assert!(matches!(
+            verify_nv_certify(&public, &bytes, &s, b"", &nv, 0, b"abcd"),
+            Err(VerifyError::NvContentsMismatch)
+        ));
+        assert!(matches!(
+            verify_nv_certify(&public, &bytes, &s, b"", &nv, 2, b"abce"),
+            Err(VerifyError::NvContentsMismatch)
+        ));
+        let mut unwritten = nv.clone();
+        unwritten.attributes = NvAttributes::AUTHREAD | NvAttributes::AUTHWRITE;
+        assert!(matches!(
+            verify_nv_certify(&public, &bytes, &s, b"", &unwritten, 2, b"abcd"),
+            Err(VerifyError::NameMismatch)
+        ));
+    }
+
+    #[test]
+    fn time_checks() {
+        let (public, bytes, s) = signed(
+            Attested::Time(TimeAttestInfo {
+                time: 5,
+                clock_info: ClockInfo::default(),
+                firmware_version: 1,
+            }),
+            b"t",
+        );
+        let a = verify_time(&public, &bytes, &s, b"t").unwrap();
+        assert!(matches!(a.attested, Attested::Time(t) if t.time == 5));
+        assert!(matches!(
+            verify_certify(&public, &bytes, &s, b"t", &b""[..]),
+            Err(VerifyError::WrongAttestType)
+        ));
     }
 
     #[test]
