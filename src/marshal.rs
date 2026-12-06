@@ -106,6 +106,51 @@ impl<'a> Reader<'a> {
         let len = self.u16()? as usize;
         self.take(len)
     }
+
+    /// Splits off the next `n` bytes as an independent sub-reader, advancing
+    /// past them. Parsing a nested, size-prefixed structure through a
+    /// sub-reader guarantees it can never read beyond its declared size.
+    pub fn sub(&mut self, n: usize) -> Result<Reader<'a>> {
+        Ok(Reader::new(self.take(n)?))
+    }
+
+    /// Reads a `TPM2B` and returns a sub-reader over its payload, for sized
+    /// structures such as `TPM2B_PUBLIC` whose body is itself a structure
+    /// (Part 2, §10.4). The payload's own nested sizes are then confined to
+    /// the outer `UINT16` count.
+    pub fn tpm2b_reader(&mut self) -> Result<Reader<'a>> {
+        let len = self.u16()? as usize;
+        self.sub(len)
+    }
+
+    /// Reads the `UINT32` element count that heads a `TPML_*` list (Part 2,
+    /// §10.9) and checks it is plausible: `count * min_elem_size` must not
+    /// exceed the bytes left.
+    ///
+    /// `min_elem_size` is the smallest wire size of one element (`0` is
+    /// treated as `1`). A hostile count is therefore rejected *before* the
+    /// caller reserves capacity for it, so `Vec::with_capacity(count)` is
+    /// bounded by the input length.
+    pub fn list_count(&mut self, min_elem_size: usize) -> Result<usize> {
+        let count = self.u32()? as usize;
+        let need = count
+            .checked_mul(min_elem_size.max(1))
+            .ok_or(Error::Malformed("TPML count overflows"))?;
+        if need > self.remaining() {
+            return Err(Error::Malformed("TPML count exceeds remaining bytes"));
+        }
+        Ok(count)
+    }
+
+    /// Fails with [`Error::Malformed`] unless every byte has been consumed —
+    /// for structures whose encoding must fill their container exactly.
+    pub fn expect_end(&self) -> Result<()> {
+        if self.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Malformed("trailing bytes after TPM structure"))
+        }
+    }
 }
 
 macro_rules! prim {
@@ -176,6 +221,101 @@ mod tests {
     fn short_read_is_error() {
         let mut r = Reader::new(&[0x00]);
         assert!(u32::unmarshal(&mut r).is_err());
+    }
+
+    #[test]
+    fn truncated_primitives_error_without_consuming() {
+        for len in 0..8 {
+            let buf = alloc::vec![0xA5u8; len];
+            let mut r = Reader::new(&buf);
+            assert_eq!(r.u64().is_ok(), len >= 8);
+            // A failed read leaves the cursor where it was.
+            assert_eq!(r.pos(), 0);
+            assert_eq!(r.u32().is_ok(), len >= 4);
+        }
+        let mut r = Reader::new(&[]);
+        assert!(r.u8().is_err());
+        assert!(r.u16().is_err());
+        assert!(r.take(1).is_err());
+        assert!(r.take(0).unwrap().is_empty());
+        assert!(r.expect_end().is_ok());
+    }
+
+    #[test]
+    fn tpm2b_size_over_remaining_rejected() {
+        // Declares 5 bytes, carries 4.
+        let mut r = Reader::new(&[0x00, 0x05, 1, 2, 3, 4]);
+        assert!(r.tpm2b().is_err());
+        // Maximum declared size with nothing behind it.
+        let mut r = Reader::new(&[0xFF, 0xFF]);
+        assert!(r.tpm2b().is_err());
+        // Truncated size prefix itself.
+        let mut r = Reader::new(&[0x00]);
+        assert!(r.tpm2b().is_err());
+        // Zero-length TPM2B is valid and empty.
+        let mut r = Reader::new(&[0x00, 0x00]);
+        assert!(r.tpm2b().unwrap().is_empty());
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn nested_sizes_confined_to_outer() {
+        // Outer TPM2B of 4 bytes whose inner TPM2B claims 3 bytes but only 2
+        // fit inside the outer one; a third byte *does* follow the outer
+        // buffer, which the inner parse must not reach.
+        let buf = [0x00, 0x04, 0x00, 0x03, 0xAA, 0xBB, 0xCC];
+        let mut r = Reader::new(&buf);
+        let mut inner = r.tpm2b_reader().unwrap();
+        assert!(inner.tpm2b().is_err());
+        assert_eq!(r.remaining(), 1);
+
+        // Well-formed nesting: inner exactly fills the outer.
+        let buf = [0x00, 0x04, 0x00, 0x02, 0xAA, 0xBB];
+        let mut r = Reader::new(&buf);
+        let mut inner = r.tpm2b_reader().unwrap();
+        assert_eq!(inner.tpm2b().unwrap(), &[0xAA, 0xBB]);
+        assert!(inner.expect_end().is_ok());
+        assert!(r.is_empty());
+
+        // Inner shorter than outer leaves trailing bytes that expect_end flags.
+        let buf = [0x00, 0x03, 0x00, 0x00, 0xEE];
+        let mut r = Reader::new(&buf);
+        let mut inner = r.tpm2b_reader().unwrap();
+        assert!(inner.tpm2b().unwrap().is_empty());
+        assert!(inner.expect_end().is_err());
+
+        // Outer size over the remaining length fails up front.
+        let mut r = Reader::new(&[0x00, 0x09, 0x00, 0x00]);
+        assert!(r.tpm2b_reader().is_err());
+        assert!(r.sub(3).is_err());
+    }
+
+    #[test]
+    fn list_count_bounded_by_remaining() {
+        // count = 2, element size 4, 8 bytes follow: accepted.
+        let buf = [0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2];
+        assert_eq!(Reader::new(&buf).list_count(4).unwrap(), 2);
+        // Same count, one byte short.
+        assert!(Reader::new(&buf[..11]).list_count(4).is_err());
+        // Hostile count that would overflow / allocate gigabytes.
+        let buf = [0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(Reader::new(&buf).list_count(1).is_err());
+        assert!(Reader::new(&buf).list_count(usize::MAX).is_err());
+        // Zero count with a zero element size is fine.
+        assert_eq!(Reader::new(&[0, 0, 0, 0]).list_count(0).unwrap(), 0);
+        // Truncated count.
+        assert!(Reader::new(&[0, 0, 0]).list_count(1).is_err());
+    }
+
+    #[test]
+    fn tpm2b_max_len_round_trip() {
+        let data = alloc::vec![0x5Au8; 0xFFFF];
+        let mut out = Vec::new();
+        marshal_tpm2b(&data, &mut out).unwrap();
+        assert_eq!(&out[..2], &[0xFF, 0xFF]);
+        let mut r = Reader::new(&out);
+        assert_eq!(r.tpm2b().unwrap().len(), 0xFFFF);
+        assert!(r.is_empty());
     }
 
     #[test]
