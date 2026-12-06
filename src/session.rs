@@ -495,7 +495,7 @@ impl core::fmt::Debug for BindParams<'_> {
 ///         .with(SessionAttributes::DECRYPT | SessionAttributes::ENCRYPT));
 /// # let _ = opts;
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SessionOptions<'a> {
     /// The session hash (`authHash`).
     pub(crate) hash_alg: Alg,
