@@ -167,3 +167,40 @@ jobs:
       # must still resolve when those items are compiled out.
       - name: cargo doc --no-deps --no-default-features
         run: cargo doc --no-deps --no-default-features
+
+  semver:
+    name: Semver vs crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # Compare against the last release only once there is one. crates.io
+      # answers 404 for an unpublished crate (and wants a User-Agent).
+      - name: Is the crate published?
+        id: published
+        run: |
+          status="$(curl -s -o /dev/null -w '%{http_code}' \
+            -A 'semver-check-ci (github actions)' \
+            https://crates.io/api/v1/crates/purecrypto-tpm)"
+          echo "crates.io status: $status"
+          if [ "$status" = 200 ]; then
+            echo "yes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "yes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Checks the public API (all features, so the OS transports count)
+      # against the newest crates.io release: anything that would break a
+      # caller fails unless Cargo.toml's version allows it. On 0.x a breaking
+      # change needs the minor bump (0.1 -> 0.2).
+      #
+      # Expected failure: master carries the intended breaking changes for
+      # 0.2.0 while Cargo.toml still says 0.1.0; release-plz's open
+      # "chore: release v0.2.0" PR bumps it. Until that merges this job
+      # reports them; that is the job doing its work, so it is deliberately
+      # not continue-on-error.
+      - name: cargo semver-checks
+        if: steps.published.outputs.yes == 'true'
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          feature-group: all-features
