@@ -3,8 +3,9 @@
 //! This crate speaks the TPM 2.0 command/response wire protocol (TCG *TPM 2.0
 //! Library Specification*, Parts 1–4) directly, with no `tpm2-tss`, no C, and
 //! no foreign code. The session cryptography it needs — SHA-2 for object
-//! Names and `cpHash`/`rpHash`, HMAC for HMAC sessions, KDFa, AES-CFB for
-//! parameter encryption — is drawn from the sibling [`purecrypto`] crate.
+//! Names and `cpHash`/`rpHash`, HMAC for HMAC sessions, KDFa (and AES-CFB,
+//! for parameter encryption once it is wired in) — is drawn from the sibling
+//! [`purecrypto`] crate.
 //!
 //! # Layers
 //!
@@ -18,25 +19,27 @@
 //!    ([`DeviceTransport`](transport::DeviceTransport)) and the
 //!    Microsoft/swtpm simulator socket
 //!    ([`SimulatorTransport`](transport::SimulatorTransport)).
-//! 4. **Sessions** ([`session`]) — KDFa, HMAC authorization sessions and
-//!    command/response parameter encryption.
+//! 4. **Sessions** ([`session`]) — KDFa and HMAC authorization sessions
+//!    (unsalted, bound or unbound). Salted sessions and parameter encryption
+//!    are not implemented yet.
 //! 5. **Commands** ([`commands`]) — typed wrappers (`Startup`, `GetRandom`,
-//!    `GetCapability`, `PcrRead`, `CreatePrimary`, `Create`, `Load`,
+//!    `GetCapability` with decoded results, `PCR_Read`/`Extend`/`Event`/
+//!    `Reset`, `ReadClock`, `Hash`, `CreatePrimary`, `Create`, `Load`,
 //!    `Unseal`, …) dispatched through [`Tpm`].
 //!
 //! # Status
 //!
-//! Early. The wire codec, the read-only command set, HMAC sessions and a
-//! create/load/unseal sealing flow are the initial milestone. Many structures
-//! and commands are not yet modelled.
+//! Early. The wire codec, the read-only command set, typed capability
+//! queries, HMAC sessions and a create/load/unseal sealing flow are the
+//! initial milestone. Many structures and commands are not yet modelled.
 //!
 //! # `no_std`
 //!
-//! The marshalling and session core is `#![no_std]` + `alloc`. The OS
-//! transports (and `std::error::Error`) require the default `std` feature;
-//! build with `--no-default-features --features alloc-only-consumers` style
-//! configs to drive a custom [`Transport`](transport::Transport) on bare
-//! metal. (The crate always needs `alloc`.)
+//! The marshalling, session and command core is `#![no_std]` + `alloc`. The
+//! OS transports (and `std::error::Error`) require the default `std` feature;
+//! build with `default-features = false` to drive your own
+//! [`Transport`](transport::Transport) on bare metal. (The crate always needs
+//! `alloc`.)
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
