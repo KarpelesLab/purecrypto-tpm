@@ -658,7 +658,11 @@ fn certify_and_get_time_with_passwords() {
     let Some((mut tpm, _guard)) = connect_clean() else {
         return;
     };
-    let srk = primary(&mut tpm, rh::OWNER, &Public::srk_ecc_p256());
+    // noDA: the wrong-password check below must not count towards
+    // dictionary-attack lockout.
+    let mut srk_template = Public::srk_ecc_p256();
+    srk_template.attributes = ObjectAttributes(srk_template.attributes.0 | ObjectAttributes::NO_DA);
+    let srk = primary(&mut tpm, rh::OWNER, &srk_template);
     let ak = primary(
         &mut tpm,
         rh::OWNER,

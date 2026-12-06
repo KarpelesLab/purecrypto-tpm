@@ -15,7 +15,7 @@ use std::rc::Rc;
 use common::connect;
 use purecrypto_tpm::session::{SaltKey, Session, SessionCipher, SessionOptions};
 use purecrypto_tpm::transport::{SimulatorTransport, Transport};
-use purecrypto_tpm::types::attributes::SessionAttributes;
+use purecrypto_tpm::types::attributes::{ObjectAttributes, SessionAttributes};
 use purecrypto_tpm::types::constants::{Alg, rh};
 use purecrypto_tpm::types::handles::Handle;
 use purecrypto_tpm::types::structures::{Buffer, Public, SensitiveCreate};
@@ -125,14 +125,12 @@ fn seal<T: Transport>(
         user_auth: Buffer::from(auth),
         data: Buffer::from(secret),
     };
+    // noDA: some tests deliberately present a wrong auth value, which must
+    // not count towards dictionary-attack lockout across runs.
+    let mut template = Public::sealed_data(Alg::SHA256);
+    template.attributes = ObjectAttributes(template.attributes.0 | ObjectAttributes::NO_DA);
     let blob = tpm
-        .create(
-            parent,
-            parent_name,
-            &sensitive,
-            &Public::sealed_data(Alg::SHA256),
-            parent_auth,
-        )
+        .create(parent, parent_name, &sensitive, &template, parent_auth)
         .expect("create");
     let obj = tpm
         .load(

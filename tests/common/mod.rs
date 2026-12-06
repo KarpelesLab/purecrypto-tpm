@@ -20,10 +20,10 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use purecrypto_tpm::Tpm;
-use purecrypto_tpm::transport::{SimulatorTransport, Transport};
-use purecrypto_tpm::types::constants::{ht, rh, su};
+use purecrypto_tpm::transport::SimulatorTransport;
+use purecrypto_tpm::types::constants::{ht, su};
 use purecrypto_tpm::types::handles::Handle;
+use purecrypto_tpm::{Auth, Tpm};
 
 /// A single simulated TPM must be driven serially: concurrent connections and
 /// interleaved commands draw `TPM_RC_RETRY`. cargo runs the tests in this
@@ -54,37 +54,14 @@ pub fn connect() -> Option<(Tpm<SimulatorTransport>, MutexGuard<'static, ()>)> {
     Some((tpm, guard))
 }
 
-/// Sends `TPM2_DictionaryAttackLockReset` (Part 3, §25.2) authorized by the
+/// Runs `TPM2_DictionaryAttackLockReset` (Part 3, §25.2) authorized by the
 /// lockout hierarchy's password (empty on a fresh swtpm), so authorization
 /// failures from earlier runs (which count towards `TPM_PT_MAX_AUTH_FAIL`)
-/// cannot leave the TPM answering `TPM_RC_LOCKOUT` (0x921).
-///
-/// Sent as a raw frame because the library does not wrap the command here.
-// TODO: switch to tpm.dictionary_attack_lock_reset() once it lands
+/// cannot leave the TPM answering `TPM_RC_LOCKOUT` (0x921). Failure is only
+/// reported: a test that needs the TPM unlocked fails on its own.
 fn reset_lockout(tpm: &mut Tpm<SimulatorTransport>) {
-    const TPM_CC_DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x0000_0139;
-    const TPM_ST_SESSIONS: u16 = 0x8002;
-    let mut frame = Vec::with_capacity(27);
-    frame.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-    frame.extend_from_slice(&27u32.to_be_bytes()); // commandSize
-    frame.extend_from_slice(&TPM_CC_DICTIONARY_ATTACK_LOCK_RESET.to_be_bytes());
-    frame.extend_from_slice(&rh::LOCKOUT.to_be_bytes()); // @lockHandle
-    // Authorization area: one TPMS_AUTH_COMMAND, the empty password.
-    frame.extend_from_slice(&9u32.to_be_bytes()); // authorizationSize
-    frame.extend_from_slice(&rh::PW.to_be_bytes()); // TPM_RS_PW
-    frame.extend_from_slice(&0u16.to_be_bytes()); // nonceCaller (empty)
-    frame.push(0x01); // continueSession
-    frame.extend_from_slice(&0u16.to_be_bytes()); // hmac = password (empty)
-    debug_assert_eq!(frame.len(), 27);
-    match tpm.transport_mut().transmit(&frame) {
-        Ok(resp) if resp.len() >= 10 => {
-            let rc = u32::from_be_bytes(resp[6..10].try_into().unwrap());
-            if rc != 0 {
-                eprintln!("note: DictionaryAttackLockReset returned 0x{rc:03x}");
-            }
-        }
-        Ok(_) => eprintln!("note: short DictionaryAttackLockReset response"),
-        Err(e) => eprintln!("note: DictionaryAttackLockReset failed: {e}"),
+    if let Err(e) = tpm.dictionary_attack_lock_reset(&mut Auth::Password(b"")) {
+        eprintln!("note: DictionaryAttackLockReset failed: {e}");
     }
 }
 

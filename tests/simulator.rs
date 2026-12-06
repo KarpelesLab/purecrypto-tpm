@@ -20,6 +20,7 @@ mod common;
 
 use common::connect;
 use purecrypto_tpm::Auth;
+use purecrypto_tpm::types::attributes::ObjectAttributes;
 use purecrypto_tpm::types::constants::{Alg, cap, pt, rh};
 use purecrypto_tpm::types::handles::Handle;
 use purecrypto_tpm::types::structures::{Buffer, Public, SensitiveCreate};
@@ -69,6 +70,10 @@ fn seal_unseal_password() {
         )
         .expect("create_primary");
 
+    // noDA: the wrong-password check below must not count towards
+    // dictionary-attack lockout across runs.
+    let mut template = Public::sealed_data(Alg::SHA256);
+    template.attributes = ObjectAttributes(template.attributes.0 | ObjectAttributes::NO_DA);
     let secret = b"password-sealed secret";
     let sensitive = SensitiveCreate {
         user_auth: Buffer::from(&b"seal-pw"[..]),
@@ -80,7 +85,7 @@ fn seal_unseal_password() {
             parent.handle,
             parent.name.as_slice(),
             &sensitive,
-            &Public::sealed_data(Alg::SHA256),
+            &template,
             &mut Auth::Password(b""),
         )
         .expect("create");
