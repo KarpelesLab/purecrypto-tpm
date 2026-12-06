@@ -3,8 +3,12 @@
 //! restricted decryption keys, password and HMAC authorization), the TPM's
 //! own `TPM2_MakeCredential` as a cross-check, host-built import blobs
 //! (ECC P-256 and RSA-2048 keys, sealed data, HMAC keys; outer and
-//! inner+outer wrapping) through `TPM2_Import` / `TPM2_Load`, and
-//! `TPM2_Rewrap`.
+//! inner+outer wrapping) through `TPM2_Import` / `TPM2_Load`,
+//! `TPM2_Rewrap`, Endorsement Key credential activation (the EK's USER role
+//! by a `PolicySecret(TPM_RH_ENDORSEMENT)` session), `TPM2_Duplicate` of a
+//! policy-duplicable key to another parent (outer, caller-keyed inner and
+//! TPM-keyed inner wrapping) followed by `Import` / `Load` / `Sign`, and
+//! signing with imported keys.
 //!
 //! An imported decryption key is proved to hold the right private key by
 //! salting an HMAC session with it: the session only works if the TPM
@@ -12,32 +16,49 @@
 //! unsealing it.
 //!
 //! Skipped unless `PURECRYPTO_TPM_SIM` names the simulator's data socket (see
-//! `tests/common/mod.rs`). Every test flushes what it loads.
+//! `tests/common/mod.rs`). Every test flushes what it loads. Wrong-auth
+//! attempts only target `noDA` objects, and each test starts with a
+//! `TPM2_DictionaryAttackLockReset` so a lockout left by other test binaries
+//! does not fail it.
 
 #![cfg(feature = "simulator")]
 
 mod common;
 
-use common::connect;
+use std::sync::MutexGuard;
+
 use purecrypto::bignum::BoxedUint;
 use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 use purecrypto::hash::Sha256;
 use purecrypto::rng::{HmacDrbg, OsRng};
 use purecrypto::rsa::BoxedRsaPrivateKey;
+use purecrypto_tpm::commands::policy::PolicyAuthArgs;
 use purecrypto_tpm::credential::{
     ImportBlob, create_import_blob, ecc_object_from_scalar, keyed_object_from_secret,
     make_credential, rsa_object_from_prime,
 };
 use purecrypto_tpm::marshal::Marshal;
-use purecrypto_tpm::session::{SaltKey, SessionCipher, SessionOptions};
+use purecrypto_tpm::policy::PolicyBuilder;
+use purecrypto_tpm::session::{SaltKey, Session, SessionCipher, SessionOptions, permanent_name};
 use purecrypto_tpm::transport::SimulatorTransport;
 use purecrypto_tpm::types::attributes::{ObjectAttributes, SessionAttributes};
-use purecrypto_tpm::types::constants::{Alg, rh};
+use purecrypto_tpm::types::constants::{Alg, cc, rh};
 use purecrypto_tpm::types::handles::Handle;
+use purecrypto_tpm::types::signature::{SigScheme, Ticket};
 use purecrypto_tpm::types::structures::{
     AsymScheme, Buffer, Public, PublicId, PublicParms, SensitiveCreate, SymDefObject,
 };
+use purecrypto_tpm::verify::verify_digest;
 use purecrypto_tpm::{Auth, AuthEntry, Error, Tpm, TpmRc};
+
+/// [`common::connect`], then `TPM2_DictionaryAttackLockReset` (empty
+/// lockout auth) so a lockout left behind by other test binaries does not
+/// fail these tests. The reset's result is ignored (`sim_policy` tests it).
+fn connect() -> Option<(Tpm<SimulatorTransport>, MutexGuard<'static, ()>)> {
+    let (mut tpm, guard) = common::connect()?;
+    let _ = tpm.dictionary_attack_lock_reset(&mut Auth::Password(b""));
+    Some((tpm, guard))
+}
 
 /// A loaded object: handle, Name and parsed public area.
 struct Loaded {
@@ -280,16 +301,193 @@ fn activate_credential_with_response_encryption() {
     tpm.flush_context(key.handle).unwrap();
 }
 
-/// TODO(policy): activating a credential made for the Endorsement Key needs
-/// the EK authorized in the USER role through a policy session satisfying
-/// `PolicySecret(TPM_RH_ENDORSEMENT)` (the TCG templates clear
-/// `userWithAuth`). Enable this once policy sessions land: create the EK
-/// from `Public::ek_rsa2048()` / `ek_ecc_p256()`, `make_credential` to its
-/// public area, and activate with `[Password(object), PolicySession(ek)]`.
+/// Starts a policy session satisfying the TCG EK policy
+/// (`PolicySecret(TPM_RH_ENDORSEMENT)`, proved with the empty endorsement
+/// auth).
+fn ek_policy_session(tpm: &mut Tpm<SimulatorTransport>) -> Session {
+    let mut s = tpm
+        .start_policy_session(&SessionOptions::new(Alg::SHA256))
+        .expect("policy session");
+    tpm.policy_secret(
+        &mut s,
+        Handle(rh::ENDORSEMENT),
+        &permanent_name(Handle(rh::ENDORSEMENT)),
+        &PolicyAuthArgs::new(),
+        &mut Auth::Password(b""),
+    )
+    .expect("PolicySecret(endorsement)");
+    s
+}
+
+/// Credential activation with a real TCG Endorsement Key: the issuer makes
+/// the credential host-side from the EK's public area and an attestation
+/// key's Name; the TPM releases it with the AK authorized by password or
+/// HMAC (ADMIN role) and the EK by a `PolicySecret(TPM_RH_ENDORSEMENT)`
+/// session (USER role; the EK templates clear `userWithAuth`).
+fn ek_credential_activation_with(ek_template: Public) {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let ek = tpm
+        .create_primary(
+            Handle(rh::ENDORSEMENT),
+            &SensitiveCreate::default(),
+            &ek_template,
+            &mut Auth::Password(b""),
+        )
+        .expect("create EK");
+    let ek_public = ek.public_area().expect("EK public");
+    assert!(
+        !ek_public
+            .attributes
+            .contains(ObjectAttributes::USER_WITH_AUTH)
+    );
+
+    // The credentialed key: a restricted signing key (an AK) under the SRK.
+    // The simulator holds three transient objects, so the SRK goes once the
+    // AK is loaded.
+    let srk = storage_parent(&mut tpm, &Public::srk_ecc_p256());
+    let ak = child(&mut tpm, &srk, &Public::ecc_restricted_signing(Alg::SHA256));
+    tpm.flush_context(srk.handle).unwrap();
+
+    let secret = b"EK-protected credential";
+    let cred = make_credential(&ek_public, ak.name.as_slice(), secret).expect("make");
+
+    // Without the policy assertion the EK refuses.
+    let mut pol = tpm
+        .start_policy_session(&SessionOptions::new(Alg::SHA256))
+        .unwrap();
+    let err = tpm
+        .activate_credential(
+            ak.handle,
+            ak.name.as_slice(),
+            ek.handle,
+            ek.name.as_slice(),
+            &cred,
+            &mut Auth::Multi(vec![
+                AuthEntry::Password(OBJECT_AUTH),
+                AuthEntry::Session {
+                    session: &mut pol,
+                    auth_value: b"",
+                },
+            ]),
+        )
+        .expect_err("EK without PolicySecret");
+    assert!(
+        matches!(err, Error::Tpm(rc) if rc.base() == TpmRc(0x09D)),
+        "{err:?}"
+    );
+    tpm.flush_session(pol).unwrap();
+
+    // Password for the AK, policy session for the EK.
+    let mut pol = ek_policy_session(&mut tpm);
+    let got = tpm
+        .activate_credential(
+            ak.handle,
+            ak.name.as_slice(),
+            ek.handle,
+            ek.name.as_slice(),
+            &cred,
+            &mut Auth::Multi(vec![
+                AuthEntry::Password(OBJECT_AUTH),
+                AuthEntry::Session {
+                    session: &mut pol,
+                    auth_value: b"",
+                },
+            ]),
+        )
+        .expect("activate with the EK policy");
+    assert_eq!(&got[..], secret);
+
+    // HMAC session for the AK, and the TPM's own MakeCredential with the EK
+    // (only its public half is used). The policy session is reused: the
+    // assertion is repeated after each use.
+    let on_tpm = tpm
+        .make_credential(
+            ek.handle,
+            ek.name.as_slice(),
+            secret,
+            ak.name.as_slice(),
+            &mut Auth::None,
+        )
+        .expect("TPM2_MakeCredential");
+    tpm.policy_secret(
+        &mut pol,
+        Handle(rh::ENDORSEMENT),
+        &permanent_name(Handle(rh::ENDORSEMENT)),
+        &PolicyAuthArgs::new(),
+        &mut Auth::Password(b""),
+    )
+    .unwrap();
+    let mut hmac = tpm.start_hmac_session(Alg::SHA256).unwrap();
+    let got = tpm
+        .activate_credential(
+            ak.handle,
+            ak.name.as_slice(),
+            ek.handle,
+            ek.name.as_slice(),
+            &on_tpm,
+            &mut Auth::Multi(vec![
+                AuthEntry::Session {
+                    session: &mut hmac,
+                    auth_value: OBJECT_AUTH,
+                },
+                AuthEntry::Session {
+                    session: &mut pol,
+                    auth_value: b"",
+                },
+            ]),
+        )
+        .expect("activate with HMAC + EK policy");
+    assert_eq!(&got[..], secret);
+
+    // A credential for another Name fails the integrity check.
+    let mut other = ak.name.as_slice().to_vec();
+    *other.last_mut().unwrap() ^= 1;
+    let wrong = make_credential(&ek_public, &other, secret).unwrap();
+    tpm.policy_secret(
+        &mut pol,
+        Handle(rh::ENDORSEMENT),
+        &permanent_name(Handle(rh::ENDORSEMENT)),
+        &PolicyAuthArgs::new(),
+        &mut Auth::Password(b""),
+    )
+    .unwrap();
+    let err = tpm
+        .activate_credential(
+            ak.handle,
+            ak.name.as_slice(),
+            ek.handle,
+            ek.name.as_slice(),
+            &wrong,
+            &mut Auth::Multi(vec![
+                AuthEntry::Session {
+                    session: &mut hmac,
+                    auth_value: OBJECT_AUTH,
+                },
+                AuthEntry::Session {
+                    session: &mut pol,
+                    auth_value: b"",
+                },
+            ]),
+        )
+        .expect_err("credential for another Name");
+    assert!(is_tpm_error(&err), "{err:?}");
+
+    tpm.flush_session(hmac).unwrap();
+    tpm.flush_session(pol).unwrap();
+    tpm.flush_context(ak.handle).unwrap();
+    tpm.flush_context(ek.handle).unwrap();
+}
+
 #[test]
-#[ignore = "needs policy sessions (PolicySecret) for the EK's USER role"]
 fn ek_credential_activation() {
-    unimplemented!("EK activation needs PolicySecret(TPM_RH_ENDORSEMENT)");
+    ek_credential_activation_with(Public::ek_ecc_p256());
+}
+
+#[test]
+fn ek_credential_activation_rsa() {
+    ek_credential_activation_with(Public::ek_rsa2048());
 }
 
 // ---------------------------------------------------------------------------
@@ -530,6 +728,7 @@ fn import_ecc_p256_keys() {
         for inner in inner_options() {
             let blob = create_import_blob(&parent.public, &sign_pub, &sign_sens, inner).unwrap();
             let k = import_and_load(&mut tpm, &parent, &blob);
+            sign_and_verify(&mut tpm, &k, &SigScheme::Ecdsa { hash: Alg::SHA256 });
             tpm.flush_context(k.handle).unwrap();
 
             let blob = create_import_blob(&parent.public, &dec_pub, &dec_sens, inner).unwrap();
@@ -614,6 +813,8 @@ fn import_rsa_2048_keys() {
         for inner in inner_options() {
             let blob = create_import_blob(&parent.public, &sign_pub, &sign_sens, inner).unwrap();
             let k = import_and_load(&mut tpm, &parent, &blob);
+            sign_and_verify(&mut tpm, &k, &SigScheme::Rsassa { hash: Alg::SHA256 });
+            sign_and_verify(&mut tpm, &k, &SigScheme::Rsapss { hash: Alg::SHA256 });
             tpm.flush_context(k.handle).unwrap();
 
             let blob = create_import_blob(&parent.public, &dec_pub, &dec_sens, inner).unwrap();
@@ -737,14 +938,227 @@ fn rewrap_moves_a_blob_between_parents() {
     tpm.flush_context(a.handle).unwrap();
 }
 
-/// TODO(policy): `TPM2_Duplicate` authorizes the object in the DUP role,
-/// which always needs a policy session (`PolicyCommandCode(TPM_CC_Duplicate)`
-/// or `PolicyDuplicationSelect`) matching the object's `authPolicy`. Enable
-/// once policy sessions land: create a duplicable child with that policy,
-/// `duplicate` it to another parent, and `import` + `unseal` the result
-/// (`DuplicateResult::to_import_blob`).
+/// Signs a fresh digest with the loaded signing key `key` (auth
+/// [`OBJECT_AUTH`]) and checks the signature host-side against its public
+/// area; a different digest must not verify.
+fn sign_and_verify(tpm: &mut Tpm<SimulatorTransport>, key: &Loaded, scheme: &SigScheme) {
+    use purecrypto::hash::Digest;
+    let digest = Sha256::digest(b"signed by a moved key").as_ref().to_vec();
+    let sig = tpm
+        .sign(
+            key.handle,
+            key.name.as_slice(),
+            &digest,
+            scheme,
+            &Ticket::null_hashcheck(),
+            &mut Auth::Password(OBJECT_AUTH),
+        )
+        .expect("sign");
+    verify_digest(&key.public, &digest, &sig).expect("host-side verification");
+    let mut other = digest.clone();
+    other[0] ^= 1;
+    assert!(verify_digest(&key.public, &other, &sig).is_err());
+}
+
+/// A duplicable variant of `template`: `fixedTPM` and `fixedParent` clear,
+/// `noDA` set (the negative tests try a password in the DUP role), and
+/// `authPolicy = policy`.
+fn duplicable(template: Public, policy: &[u8]) -> Public {
+    let mut t = template;
+    t.attributes = ObjectAttributes(
+        (t.attributes.0 & !(ObjectAttributes::FIXED_TPM | ObjectAttributes::FIXED_PARENT))
+            | ObjectAttributes::NO_DA,
+    );
+    t.auth_policy = Buffer::from(policy);
+    t
+}
+
+/// `TPM2_Duplicate` end to end: a key whose `authPolicy` is
+/// `PolicyCommandCode(TPM2_Duplicate)` is duplicated from parent A to
+/// parent B (loaded public-only), with an outer wrapper only, with an inner
+/// wrapper keyed by the caller (`encryptionKeyIn`), and with an inner
+/// wrapper keyed by the TPM (`encryptionKeyOut`). Each blob is imported
+/// under B, loaded and used to sign. A second key, limited to B by
+/// `PolicyDuplicationSelect`, takes the same path.
+///
+/// The simulator holds three transient objects, so B is a primary that is
+/// flushed and re-created (same template, hence same key) around the
+/// duplication.
 #[test]
-#[ignore = "needs policy sessions (PolicyCommandCode) for the DUP role"]
 fn duplicate_and_import_end_to_end() {
-    unimplemented!("Duplicate needs a policy session");
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    let b = storage_parent(&mut tpm, &Public::srk_rsa2048());
+    let (b_public, b_name) = (b.public.clone(), b.name.clone());
+    tpm.flush_context(b.handle).unwrap();
+
+    let a = storage_parent(&mut tpm, &Public::srk_ecc_p256());
+    let b_ext = tpm.load_external(&b_public, Handle(rh::NULL)).expect("ext");
+    assert_eq!(b_ext.name, b_name);
+
+    let dup_policy = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .command_code(cc::DUPLICATE)
+        .into_digest();
+    let key = child(
+        &mut tpm,
+        &a,
+        &duplicable(Public::ecc_signing(Alg::SHA256), &dup_policy),
+    );
+
+    // The DUP role always needs a policy session: the correct password is
+    // refused, and so is a policy session without the assertion.
+    let err = tpm
+        .duplicate(
+            key.handle,
+            key.name.as_slice(),
+            b_ext.handle,
+            b_ext.name.as_slice(),
+            &[],
+            &SymDefObject::null(),
+            &mut Auth::Password(OBJECT_AUTH),
+        )
+        .expect_err("password in the DUP role");
+    assert!(is_tpm_error(&err), "{err:?}");
+    let mut s = tpm
+        .start_policy_session(&SessionOptions::new(Alg::SHA256))
+        .unwrap();
+    let err = tpm
+        .duplicate(
+            key.handle,
+            key.name.as_slice(),
+            b_ext.handle,
+            b_ext.name.as_slice(),
+            &[],
+            &SymDefObject::null(),
+            &mut Auth::Session {
+                session: &mut s,
+                auth_value: b"",
+            },
+        )
+        .expect_err("policy session without PolicyCommandCode");
+    assert!(
+        matches!(err, Error::Tpm(rc) if rc.base() == TpmRc(0x09D)),
+        "{err:?}"
+    );
+
+    let inner_key = [0x5Au8; 16];
+    let cases: [(&[u8], SymDefObject); 3] = [
+        (&[], SymDefObject::null()),
+        (&inner_key, SymDefObject::aes128_cfb()),
+        (&[], SymDefObject::aes128_cfb()),
+    ];
+    let mut blobs = Vec::new();
+    for (key_in, sym) in cases {
+        tpm.policy_command_code(&mut s, cc::DUPLICATE).unwrap();
+        let d = tpm
+            .duplicate(
+                key.handle,
+                key.name.as_slice(),
+                b_ext.handle,
+                b_ext.name.as_slice(),
+                key_in,
+                &sym,
+                &mut Auth::Session {
+                    session: &mut s,
+                    auth_value: b"",
+                },
+            )
+            .expect("duplicate");
+        let tpm_keyed = key_in.is_empty() && sym != SymDefObject::null();
+        assert_eq!(d.encryption_key_out.len(), if tpm_keyed { 16 } else { 0 });
+        assert!(!d.out_sym_seed.is_empty(), "outer wrapper to B");
+        let enc = (!key_in.is_empty()).then_some(key_in);
+        blobs.push(d.to_import_blob(key.public.clone(), enc, sym));
+    }
+    tpm.flush_context(key.handle).unwrap();
+
+    // PolicyDuplicationSelect: duplication only to B (any object Name, so
+    // the policy does not depend on the key's own Name).
+    let select_policy = PolicyBuilder::new(Alg::SHA256)
+        .unwrap()
+        .duplication_select(&[], b_name.as_slice(), false)
+        .into_digest();
+    let key2 = child(
+        &mut tpm,
+        &a,
+        &duplicable(Public::ecc_signing(Alg::SHA256), &select_policy),
+    );
+    tpm.policy_duplication_select(&mut s, key2.name.as_slice(), b_name.as_slice(), false)
+        .unwrap();
+    let d = tpm
+        .duplicate(
+            key2.handle,
+            key2.name.as_slice(),
+            b_ext.handle,
+            b_ext.name.as_slice(),
+            &inner_key,
+            &SymDefObject::aes128_cfb(),
+            &mut Auth::Session {
+                session: &mut s,
+                auth_value: b"",
+            },
+        )
+        .expect("duplicate under PolicyDuplicationSelect");
+    blobs.push(d.to_import_blob(
+        key2.public.clone(),
+        Some(&inner_key),
+        SymDefObject::aes128_cfb(),
+    ));
+    // The selection names B: the same assertion cannot duplicate to A.
+    tpm.policy_duplication_select(&mut s, key2.name.as_slice(), b_name.as_slice(), false)
+        .unwrap();
+    let err = tpm
+        .duplicate(
+            key2.handle,
+            key2.name.as_slice(),
+            a.handle,
+            a.name.as_slice(),
+            &[],
+            &SymDefObject::null(),
+            &mut Auth::Session {
+                session: &mut s,
+                auth_value: b"",
+            },
+        )
+        .expect_err("duplicate to a parent outside the selection");
+    assert!(is_tpm_error(&err), "{err:?}");
+    tpm.flush_session(s).unwrap();
+    tpm.flush_context(key2.handle).unwrap();
+    tpm.flush_context(b_ext.handle).unwrap();
+
+    // Under B: import, load (the TPM checks the private half against the
+    // public area) and sign.
+    let b = storage_parent(&mut tpm, &Public::srk_rsa2048());
+    assert_eq!(b.name, b_name, "re-created primary is the same key");
+    for blob in &blobs {
+        let k = import_and_load(&mut tpm, &b, blob);
+        sign_and_verify(&mut tpm, &k, &SigScheme::Ecdsa { hash: Alg::SHA256 });
+        tpm.flush_context(k.handle).unwrap();
+    }
+    // An inner-wrapped blob needs its key.
+    let mut no_key = blobs[1].clone();
+    no_key.encryption_key = Buffer(vec![0xA5; 16]);
+    let err = tpm
+        .import(
+            b.handle,
+            b.name.as_slice(),
+            &no_key,
+            &mut Auth::Password(PARENT_AUTH),
+        )
+        .expect_err("wrong inner key");
+    assert!(is_tpm_error(&err), "{err:?}");
+    // The blobs are wrapped to B, not A.
+    let err = tpm
+        .import(
+            a.handle,
+            a.name.as_slice(),
+            &blobs[0],
+            &mut Auth::Password(PARENT_AUTH),
+        )
+        .expect_err("wrapped to B, not A");
+    assert!(is_tpm_error(&err), "{err:?}");
+    tpm.flush_context(b.handle).unwrap();
+    tpm.flush_context(a.handle).unwrap();
 }
