@@ -5,22 +5,40 @@
 //! [`crate::commands`], implemented as `impl Tpm` blocks). The low-level
 //! [`Tpm::run`] here is what those methods build on: it lays out the
 //! tag/size/code header, the handle area, an optional authorization area, and
-//! the parameter area, then unframes the response — verifying the session HMAC
-//! when an HMAC session authorizes the command.
+//! the parameter area, then unframes the response — verifying every session
+//! HMAC and applying session parameter encryption in both directions.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
+use purecrypto::zeroize::Zeroizing;
+
 use crate::error::{Error, Result, TpmRc};
-use crate::marshal::{Marshal, Reader, Unmarshal, marshal_tpm2b};
-use crate::session::{AuthResponse, Session};
+use crate::marshal::{Marshal, Reader, Unmarshal};
+use crate::session::{AuthCommand, AuthResponse, Session};
 use crate::transport::Transport;
 use crate::types::attributes::SessionAttributes;
 use crate::types::constants::{rh, st};
 use crate::types::handles::Handle;
 use crate::{crypto, types::constants::Alg};
 
-/// How a command is authorized.
+/// The most authorization-area entries one command may carry (Part 1,
+/// §18.2: one per authorized handle plus audit/encryption sessions, three in
+/// total).
+const MAX_SESSIONS: usize = 3;
+
+/// How a command is authorized: the contents of its authorization area.
+///
+/// The common cases — no authorization, one password, one HMAC session — have
+/// their own variants. Anything else (several authorized handles, or an extra
+/// session used only for parameter encryption or audit) is
+/// [`Auth::Multi`]; [`Auth::with_extra`] builds the frequent "authorize with
+/// X, encrypt with session S" form.
+///
+/// Authorizing entries map positionally to the command's handles: the first
+/// one authorizes the first handle, and so on (Part 1, §18.2). HMAC entries are
+/// keyed by that handle's auth value and Name.
 pub enum Auth<'a> {
     /// No authorization area (`TPM_ST_NO_SESSIONS`).
     None,
@@ -29,23 +47,141 @@ pub enum Auth<'a> {
     Password(&'a [u8]),
     /// An HMAC session authorization. `auth_value` is the auth of the object
     /// being authorized (the first command handle); the session proves
-    /// knowledge of it without transmitting it.
+    /// knowledge of it without transmitting it. If the session's attributes
+    /// include [`SessionAttributes::DECRYPT`] / [`SessionAttributes::ENCRYPT`]
+    /// it also encrypts the first command / response parameter.
     Session {
         /// The established session (mutated as the nonce chain advances).
         session: &'a mut Session,
         /// The auth value of the authorized object.
         auth_value: &'a [u8],
     },
+    /// Up to three entries, in authorization-area order. All
+    /// handle-authorizing entries ([`AuthEntry::Password`],
+    /// [`AuthEntry::Session`]) must come before any [`AuthEntry::Extra`].
+    Multi(Vec<AuthEntry<'a>>),
 }
 
-impl Auth<'_> {
-    fn uses_session_area(&self) -> bool {
-        !matches!(self, Auth::None)
+/// One entry of an [`Auth::Multi`] authorization area.
+pub enum AuthEntry<'a> {
+    /// A password authorization of the next command handle.
+    Password(&'a [u8]),
+    /// An HMAC-session authorization of the next command handle, whose auth
+    /// value is `auth_value`.
+    Session {
+        /// The established session.
+        session: &'a mut Session,
+        /// The auth value of the authorized handle.
+        auth_value: &'a [u8],
+    },
+    /// A session that authorizes no handle, present for parameter encryption
+    /// (`decrypt` / `encrypt` attributes) or audit. Its HMAC and encryption
+    /// keys use the `sessionKey` alone, so it should be salted or bound to be
+    /// useful for encryption.
+    Extra(&'a mut Session),
+}
+
+impl<'a> Auth<'a> {
+    /// Appends an [`AuthEntry::Extra`] session (e.g. one used only for
+    /// parameter encryption) to this authorization, turning it into
+    /// [`Auth::Multi`].
+    pub fn with_extra(self, session: &'a mut Session) -> Auth<'a> {
+        let mut v = match self {
+            Auth::None => Vec::new(),
+            Auth::Password(pw) => vec![AuthEntry::Password(pw)],
+            Auth::Session {
+                session,
+                auth_value,
+            } => vec![AuthEntry::Session {
+                session,
+                auth_value,
+            }],
+            Auth::Multi(v) => v,
+        };
+        v.push(AuthEntry::Extra(session));
+        Auth::Multi(v)
+    }
+
+    /// Reborrows the entries as a uniform list.
+    fn slots(&mut self) -> Vec<Slot<'_>> {
+        fn entry<'s>(e: &'s mut AuthEntry<'_>) -> Slot<'s> {
+            match e {
+                AuthEntry::Password(pw) => Slot::Password(pw),
+                AuthEntry::Session {
+                    session,
+                    auth_value,
+                } => Slot::Hmac {
+                    session,
+                    auth_value: Some(auth_value),
+                },
+                AuthEntry::Extra(session) => Slot::Hmac {
+                    session,
+                    auth_value: None,
+                },
+            }
+        }
+        match self {
+            Auth::None => Vec::new(),
+            Auth::Password(pw) => vec![Slot::Password(pw)],
+            Auth::Session {
+                session,
+                auth_value,
+            } => vec![Slot::Hmac {
+                session,
+                auth_value: Some(auth_value),
+            }],
+            Auth::Multi(v) => v.iter_mut().map(entry).collect(),
+        }
     }
 }
 
+/// An authorization-area entry, normalised for [`Tpm::run`].
+enum Slot<'s> {
+    Password(&'s [u8]),
+    /// `auth_value == None` for a session that authorizes no handle.
+    Hmac {
+        session: &'s mut Session,
+        auth_value: Option<&'s [u8]>,
+    },
+}
+
+impl Slot<'_> {
+    fn authorizes_handle(&self) -> bool {
+        !matches!(
+            self,
+            Slot::Hmac {
+                auth_value: None,
+                ..
+            }
+        )
+    }
+
+    fn attributes(&self) -> SessionAttributes {
+        match self {
+            Slot::Password(_) => SessionAttributes::continue_session(),
+            Slot::Hmac { session, .. } => session.attributes,
+        }
+    }
+}
+
+/// Per-command session bookkeeping shared by request building and response
+/// checking.
+struct SessionPlan {
+    /// HMAC key per slot; `None` for passwords.
+    hmac_keys: Vec<Option<Zeroizing<Vec<u8>>>>,
+    /// Parameter-encryption `sessionValue` per slot; `None` for passwords.
+    enc_keys: Vec<Option<Zeroizing<Vec<u8>>>>,
+    /// The attributes each slot sends with this command.
+    attrs: Vec<SessionAttributes>,
+    /// Index of the session with `decrypt` set, if any.
+    decrypt: Option<usize>,
+    /// Index of the session with `encrypt` set, if any.
+    encrypt: Option<usize>,
+}
+
 /// A parsed, success-checked response: the response handles and the raw
-/// parameter bytes (to be unmarshalled by the calling command).
+/// parameter bytes (to be unmarshalled by the calling command), already
+/// decrypted if an `encrypt` session was used.
 pub(crate) struct RawResponse {
     pub handles: Vec<Handle>,
     pub params: Vec<u8>,
@@ -78,10 +214,17 @@ impl<T: Transport> Tpm<T> {
     /// * `handles` — the handle-area handles, in spec order.
     /// * `names` — the Name of each handle in `handles` (for `cpHash`); use
     ///   [`crate::session::permanent_name`] for permanent/PCR handles and the
-    ///   load-time Name for objects. Only consulted for HMAC sessions.
-    /// * `params` — the marshalled parameter area.
+    ///   load-time Name for objects. Required (one per handle) whenever an
+    ///   HMAC session is used.
+    /// * `params` — the marshalled parameter area, in the clear. If a session
+    ///   has `decrypt` set, its first field must be a `TPM2B`; it is encrypted
+    ///   here before `cpHash` is computed (Part 1, §21.1).
     /// * `auth` — how the command is authorized.
     /// * `resp_handles` — how many handles the response carries.
+    ///
+    /// With an `encrypt` session, the first response parameter is decrypted
+    /// after every response HMAC has been verified, so `params` in the result
+    /// is always plaintext.
     pub(crate) fn run(
         &mut self,
         code: u32,
@@ -91,48 +234,75 @@ impl<T: Transport> Tpm<T> {
         auth: &mut Auth<'_>,
         resp_handles: usize,
     ) -> Result<RawResponse> {
-        let use_sessions = auth.uses_session_area();
+        let mut slots = auth.slots();
+        let plan = plan_sessions(&mut slots, handles, names, params)?;
 
         let mut body = Vec::new();
         for h in handles {
             h.marshal(&mut body);
         }
 
-        if use_sessions {
+        // Parameter encryption happens first: cpHash covers the ciphertext.
+        let mut params = Zeroizing::new(params.to_vec());
+        if let Some(d) = plan.decrypt {
+            let (start, end) = first_tpm2b(&params).ok_or(Error::Usage(
+                "decrypt session needs a TPM2B first parameter",
+            ))?;
+            if let Slot::Hmac { session, .. } = &slots[d] {
+                let key = plan.enc_keys[d].as_ref().expect("HMAC slot has a value");
+                session.crypt_param(key, &mut params[start..end], true)?;
+            }
+        }
+
+        if !slots.is_empty() {
+            // nonceTPM of a decrypt/encrypt session other than the first goes
+            // into the first session's HMAC (Part 1, §19.6.5).
+            let nonce_of = |i: usize| match &slots[i] {
+                Slot::Hmac { session, .. } => session.nonce_tpm().to_vec(),
+                Slot::Password(_) => Vec::new(),
+            };
+            let mut extra: Vec<Vec<u8>> = Vec::new();
+            if let Some(d) = plan.decrypt.filter(|&d| d != 0) {
+                extra.push(nonce_of(d));
+            }
+            if let Some(e) = plan.encrypt.filter(|&e| e != 0 && Some(e) != plan.decrypt) {
+                extra.push(nonce_of(e));
+            }
+
             let mut area = Vec::new();
-            match auth {
-                Auth::None => unreachable!(),
-                Auth::Password(pw) => {
-                    Handle(rh::PW).marshal(&mut area);
-                    marshal_tpm2b(&[], &mut area).ok(); // empty nonceCaller
-                    area.push(SessionAttributes::CONTINUE_SESSION);
-                    marshal_tpm2b(pw, &mut area)
-                        .map_err(|_| Error::Usage("auth value too long"))?;
-                }
-                Auth::Session {
-                    session,
-                    auth_value,
-                } => {
-                    let object_name = names.first().copied().unwrap_or(&[]);
-                    let cp = cp_hash(session.hash_alg, code, names, params)?;
-                    let nonce = session_nonce(session)?;
-                    let ac = session.command_auth(&cp, auth_value, object_name, nonce)?;
-                    ac.session_handle.marshal(&mut area);
-                    marshal_tpm2b(&ac.nonce_caller, &mut area).ok();
-                    area.push(ac.attributes.0);
-                    marshal_tpm2b(&ac.hmac, &mut area).ok();
-                }
+            for (i, slot) in slots.iter().enumerate() {
+                let entry = match slot {
+                    Slot::Password(pw) => AuthCommand {
+                        session_handle: Handle(rh::PW),
+                        nonce_caller: Vec::new(),
+                        attributes: SessionAttributes::continue_session(),
+                        hmac: pw.to_vec(),
+                    },
+                    Slot::Hmac { session, .. } => {
+                        let cp = cp_hash(session.hash_alg, code, names, &params)?;
+                        let key = plan.hmac_keys[i].as_ref().expect("HMAC slot has a value");
+                        let ex: Vec<&[u8]> = if i == 0 {
+                            extra.iter().map(Vec::as_slice).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        session.command_hmac(key, &cp, &ex, plan.attrs[i])?
+                    }
+                };
+                entry
+                    .marshal_into(&mut area)
+                    .map_err(|_| Error::Usage("auth value too long"))?;
             }
             (area.len() as u32).marshal(&mut body);
             body.extend_from_slice(&area);
         }
 
-        body.extend_from_slice(params);
+        body.extend_from_slice(&params);
 
-        let tag = if use_sessions {
-            st::SESSIONS
-        } else {
+        let tag = if slots.is_empty() {
             st::NO_SESSIONS
+        } else {
+            st::SESSIONS
         };
         let total = 10u32 + body.len() as u32;
         let mut frame = Vec::with_capacity(total as usize);
@@ -147,7 +317,7 @@ impl<T: Transport> Tpm<T> {
         let mut attempt = 0u32;
         loop {
             let resp = self.transport.transmit(&frame)?;
-            match self.parse_response(code, &resp, auth, names, resp_handles) {
+            match parse_response(code, &resp, &mut slots, &plan, resp_handles) {
                 Err(Error::Tpm(rc)) if is_transient(rc) && attempt < MAX_TRANSIENT_RETRIES => {
                     attempt += 1;
                     backoff(attempt);
@@ -156,57 +326,182 @@ impl<T: Transport> Tpm<T> {
             }
         }
     }
+}
 
-    fn parse_response(
-        &mut self,
-        code: u32,
-        resp: &[u8],
-        auth: &mut Auth<'_>,
-        names: &[&[u8]],
-        resp_handles: usize,
-    ) -> Result<RawResponse> {
-        let mut r = Reader::new(resp);
-        let tag = r.u16()?;
-        let size = r.u32()? as usize;
-        let rc = r.u32()?;
-        if rc != 0 {
-            return Err(Error::rc(rc));
-        }
-        if size != resp.len() {
-            return Err(Error::Protocol(String::from(
-                "response size header disagrees with received length",
-            )));
-        }
+/// Validates the authorization area, draws fresh `nonceCaller`s and computes
+/// each session's `sessionValue` and the attributes it sends.
+///
+/// A command with an empty parameter area has nothing to encrypt, so a
+/// session's `decrypt` request is dropped for it (and the attributes actually
+/// sent, which the HMACs cover, reflect that). This lets one session with
+/// `decrypt | encrypt` drive e.g. both `TPM2_Create` and `TPM2_Unseal`.
+fn plan_sessions(
+    slots: &mut [Slot<'_>],
+    handles: &[Handle],
+    names: &[&[u8]],
+    params: &[u8],
+) -> Result<SessionPlan> {
+    if slots.len() > MAX_SESSIONS {
+        return Err(Error::Usage(
+            "at most three authorization sessions per command",
+        ));
+    }
+    let n_auth = slots.iter().take_while(|s| s.authorizes_handle()).count();
+    if slots[n_auth..].iter().any(Slot::authorizes_handle) {
+        return Err(Error::Usage(
+            "handle authorizations must precede audit/encryption-only sessions",
+        ));
+    }
+    if n_auth > handles.len() {
+        return Err(Error::Usage("more authorizations than command handles"));
+    }
+    let any_hmac = slots.iter().any(|s| matches!(s, Slot::Hmac { .. }));
+    if any_hmac && names.len() != handles.len() {
+        return Err(Error::Usage(
+            "HMAC sessions need one Name per command handle",
+        ));
+    }
 
-        let mut rhandles = Vec::with_capacity(resp_handles);
-        for _ in 0..resp_handles {
-            rhandles.push(Handle::unmarshal(&mut r)?);
+    let mut decrypt = None;
+    let mut encrypt = None;
+    let mut attrs = Vec::with_capacity(slots.len());
+    for (i, slot) in slots.iter().enumerate() {
+        if let Slot::Hmac { session, .. } = slot
+            && !session.is_active()
+        {
+            return Err(Error::Usage("session is no longer loaded in the TPM"));
         }
+        let mut a = slot.attributes();
+        if params.is_empty() {
+            a = SessionAttributes(a.0 & !SessionAttributes::DECRYPT);
+        }
+        attrs.push(a);
+        if a.contains(SessionAttributes::DECRYPT) && decrypt.replace(i).is_some() {
+            return Err(Error::Usage("only one session may set `decrypt`"));
+        }
+        if a.contains(SessionAttributes::ENCRYPT) && encrypt.replace(i).is_some() {
+            return Err(Error::Usage("only one session may set `encrypt`"));
+        }
+    }
 
-        let params = if tag == st::SESSIONS {
-            let param_size = r.u32()? as usize;
-            let pbytes = r.take(param_size)?.to_vec();
-            // The response authorization area follows the parameters.
-            let auth_resp = parse_auth_response(&mut r)?;
-            if let Auth::Session {
+    let mut hmac_keys = Vec::with_capacity(slots.len());
+    let mut enc_keys = Vec::with_capacity(slots.len());
+    for (i, slot) in slots.iter_mut().enumerate() {
+        match slot {
+            Slot::Password(_) => {
+                hmac_keys.push(None);
+                enc_keys.push(None);
+            }
+            Slot::Hmac {
                 session,
                 auth_value,
-            } = auth
-            {
-                let object_name = names.first().copied().unwrap_or(&[]);
-                let rp = rp_hash(session.hash_alg, rc, code, &pbytes)?;
-                session.verify_response(&rp, auth_value, object_name, &auth_resp)?;
+            } => {
+                session.set_nonce_caller(session_nonce(session)?);
+                let auth = auth_value.map(|a| (a, names[i]));
+                hmac_keys.push(Some(session.hmac_key(auth)));
+                enc_keys.push(Some(session.encryption_key(*auth_value)));
             }
-            pbytes
-        } else {
-            r.take(r.remaining())?.to_vec()
-        };
-
-        Ok(RawResponse {
-            handles: rhandles,
-            params,
-        })
+        }
     }
+    Ok(SessionPlan {
+        hmac_keys,
+        enc_keys,
+        attrs,
+        decrypt,
+        encrypt,
+    })
+}
+
+/// The `[start, end)` byte range of the data of the `TPM2B` at the head of
+/// `params`, or `None` if `params` does not start with a complete one.
+fn first_tpm2b(params: &[u8]) -> Option<(usize, usize)> {
+    let len = u16::from_be_bytes([*params.first()?, *params.get(1)?]) as usize;
+    (params.len() >= 2 + len).then_some((2, 2 + len))
+}
+
+fn parse_response(
+    code: u32,
+    resp: &[u8],
+    slots: &mut [Slot<'_>],
+    plan: &SessionPlan,
+    resp_handles: usize,
+) -> Result<RawResponse> {
+    let mut r = Reader::new(resp);
+    let tag = r.u16()?;
+    let size = r.u32()? as usize;
+    let rc = r.u32()?;
+    if rc != 0 {
+        return Err(Error::rc(rc));
+    }
+    if size != resp.len() {
+        return Err(Error::Protocol(String::from(
+            "response size header disagrees with received length",
+        )));
+    }
+
+    let mut rhandles = Vec::with_capacity(resp_handles);
+    for _ in 0..resp_handles {
+        rhandles.push(Handle::unmarshal(&mut r)?);
+    }
+
+    let has_sessions = tag == st::SESSIONS;
+    if has_sessions != !slots.is_empty() {
+        return Err(Error::Protocol(String::from(
+            "response session tag does not match the command's authorization area",
+        )));
+    }
+    if !has_sessions {
+        return Ok(RawResponse {
+            handles: rhandles,
+            params: r.take(r.remaining())?.to_vec(),
+        });
+    }
+
+    let param_size = r.u32()? as usize;
+    let mut pbytes = r.take(param_size)?.to_vec();
+    // The response authorization area follows the parameters: one entry per
+    // command session, in the same order.
+    let mut entries = Vec::with_capacity(slots.len());
+    for _ in 0..slots.len() {
+        entries.push(parse_auth_response(&mut r)?);
+    }
+    if !r.is_empty() {
+        return Err(Error::Protocol(String::from(
+            "trailing bytes after the response authorization area",
+        )));
+    }
+
+    // Verify every HMAC (over the still-encrypted parameters) before
+    // absorbing any nonce or decrypting anything.
+    for (i, slot) in slots.iter().enumerate() {
+        if let Slot::Hmac { session, .. } = slot {
+            let rp = rp_hash(session.hash_alg, rc, code, &pbytes)?;
+            let key = plan.hmac_keys[i].as_ref().expect("HMAC slot has a value");
+            session.check_response(key, &rp, &entries[i])?;
+        }
+    }
+    for (slot, entry) in slots.iter_mut().zip(entries.iter()) {
+        if let Slot::Hmac { session, .. } = slot {
+            session.absorb_response(entry);
+        }
+    }
+
+    if let Some(e) = plan.encrypt {
+        let (start, end) = first_tpm2b(&pbytes).ok_or_else(|| {
+            Error::Protocol(String::from(
+                "encrypt session used but the response has no TPM2B first parameter",
+            ))
+        })?;
+        if let Slot::Hmac { session, .. } = &slots[e] {
+            let key = plan.enc_keys[e].as_ref().expect("HMAC slot has a value");
+            session.crypt_param(key, &mut pbytes[start..end], false)?;
+        }
+    }
+
+    Ok(RawResponse {
+        handles: rhandles,
+        params: pbytes,
+    })
 }
 
 /// `cpHash = H(commandCode || Name(handle)... || parameters)`.

@@ -60,4 +60,4 @@ mod tpm;
 
 pub use error::{Error, Result, TpmRc};
 pub use session::Session;
-pub use tpm::{Auth, Tpm};
+pub use tpm::{Auth, AuthEntry, Tpm};
