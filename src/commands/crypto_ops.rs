@@ -78,9 +78,11 @@ impl<T: Transport> Tpm<T> {
     /// RSA public key `key`. Needs no authorization.
     ///
     /// `scheme` may be [`RsaDecryptScheme::Null`] only if the key has its own
-    /// scheme. With OAEP, `label` is the label: the TPM appends a zero byte
-    /// if it does not already end with one, so a host decrypting the result
-    /// must use the label with that terminator. Pass `&[]` for none.
+    /// scheme. With OAEP, `label` is the OAEP label. It must be empty or a
+    /// NUL-terminated string whose terminator is included (e.g.
+    /// `b"label\0"`); the TPM rejects any other label with `TPM_RC_VALUE`
+    /// (Part 1, §B.4; Part 3, §14.2). The label bytes, terminator included,
+    /// are what a host decrypting the result must use.
     pub fn rsa_encrypt(
         &mut self,
         key: Handle,
@@ -96,7 +98,8 @@ impl<T: Transport> Tpm<T> {
 
     /// `TPM2_RSA_Decrypt` (Part 3, §14.3): decrypt `ciphertext` with the
     /// loaded RSA decryption key `key` (authorized via `auth`). `scheme` and
-    /// `label` must match those used to encrypt.
+    /// `label` must match those used to encrypt; `label` must be empty or
+    /// NUL-terminated, as for [`rsa_encrypt`](Tpm::rsa_encrypt).
     pub fn rsa_decrypt(
         &mut self,
         key: Handle,
