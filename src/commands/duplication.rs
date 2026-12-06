@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::marshal::{Marshal, Reader, marshal_tpm2b};
 use crate::tpm::{Auth, Tpm};
 use crate::transport::Transport;
-use crate::types::constants::cc_credential;
+use crate::types::constants::cc;
 use crate::types::handles::Handle;
 use crate::types::structures::{Buffer, SymDefObject};
 
@@ -44,14 +44,7 @@ impl<T: Transport> Tpm<T> {
         marshal_tpm2b(blob.duplicate.as_slice(), &mut p)?; // duplicate
         marshal_tpm2b(blob.in_sym_seed.as_slice(), &mut p)?; // inSymSeed
         blob.symmetric_alg.marshal(&mut p); // symmetricAlg
-        let resp = self.run(
-            cc_credential::IMPORT,
-            &[parent],
-            &[parent_name],
-            &p,
-            auth,
-            0,
-        );
+        let resp = self.run(cc::IMPORT, &[parent], &[parent_name], &p, auth, 0);
         purecrypto::zeroize::Zeroize::zeroize(&mut p);
         let resp = resp?;
         let mut r = Reader::new(&resp.params);
@@ -91,7 +84,7 @@ impl<T: Transport> Tpm<T> {
             .map_err(|_| Error::Usage("encryption key too long"))?; // encryptionKeyIn
         symmetric_alg.marshal(&mut p); // symmetricAlg
         let resp = self.run(
-            cc_credential::DUPLICATE,
+            cc::DUPLICATE,
             &[object, new_parent],
             &[object_name, new_parent_name],
             &p,
@@ -137,7 +130,7 @@ impl<T: Transport> Tpm<T> {
         marshal_tpm2b(name, &mut p).map_err(|_| Error::Usage("Name too long"))?; // name
         in_sym_seed.marshal(&mut p); // inSymSeed
         let resp = self.run(
-            cc_credential::REWRAP,
+            cc::REWRAP,
             &[old_parent, new_parent],
             &[old_parent_name, new_parent_name],
             &p,

@@ -19,8 +19,8 @@ use crate::types::structures::{Buffer, Public};
 
 pub mod attest;
 pub mod context;
-pub mod crypto_ops;
 pub mod credential;
+pub mod crypto_ops;
 pub mod duplication;
 pub mod hierarchy;
 pub mod misc;

@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::marshal::{Marshal, Reader, marshal_tpm2b};
 use crate::tpm::{Auth, Tpm};
 use crate::transport::Transport;
-use crate::types::constants::cc_credential;
+use crate::types::constants::cc;
 use crate::types::handles::Handle;
 use crate::types::structures::Buffer;
 
@@ -46,14 +46,7 @@ impl<T: Transport> Tpm<T> {
         let mut p = Vec::new();
         marshal_tpm2b(credential, &mut p).map_err(|_| Error::Usage("credential too long"))?;
         marshal_tpm2b(object_name, &mut p).map_err(|_| Error::Usage("object Name too long"))?;
-        let resp = self.run(
-            cc_credential::MAKE_CREDENTIAL,
-            &[handle],
-            &[key_name],
-            &p,
-            auth,
-            0,
-        )?;
+        let resp = self.run(cc::MAKE_CREDENTIAL, &[handle], &[key_name], &p, auth, 0)?;
         let mut r = Reader::new(&resp.params);
         let credential_blob = Buffer(r.tpm2b()?.to_vec()); // credentialBlob
         let secret = Buffer(r.tpm2b()?.to_vec()); // secret
@@ -98,7 +91,7 @@ impl<T: Transport> Tpm<T> {
         credential.credential_blob.marshal(&mut p); // TPM2B_ID_OBJECT
         credential.secret.marshal(&mut p); // TPM2B_ENCRYPTED_SECRET
         let resp = self.run(
-            cc_credential::ACTIVATE_CREDENTIAL,
+            cc::ACTIVATE_CREDENTIAL,
             &[activate_handle, key_handle],
             &[activate_name, key_name],
             &p,
