@@ -14,6 +14,7 @@ pub mod capability;
 pub mod constants;
 pub mod handles;
 pub mod nv;
+pub mod sensitive;
 pub mod signature;
 pub mod structures;
 
