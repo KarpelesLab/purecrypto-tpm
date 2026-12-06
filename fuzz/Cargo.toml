@@ -6,6 +6,10 @@
 #   cargo install cargo-fuzz
 #   cd fuzz && cargo +nightly fuzz run unmarshal -- -max_total_time=60
 #
+# The harness uses the library's `__fuzz` hooks (a session with chosen nonces,
+# raw salt encryption), which only exist under `--cfg fuzzing`. `cargo fuzz`
+# sets it; a plain check needs `RUSTFLAGS="--cfg fuzzing" cargo +nightly check`.
+#
 # Targets:
 #   unmarshal         - the marshal `Reader` and every `Unmarshal` impl, with
 #                       re-marshal round trips

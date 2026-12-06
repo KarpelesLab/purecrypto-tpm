@@ -516,6 +516,10 @@ cargo +nightly fuzz list
 cargo +nightly fuzz run response_sessions -- -max_total_time=300 -malloc_limit_mb=64
 ```
 
+The harness reaches a few internals (a session with chosen nonces, raw salt
+encryption) through a hidden `__fuzz` module that only exists under
+`--cfg fuzzing`, which `cargo fuzz` sets; it is not part of the API.
+
 Real TPM responses make good seeds for the `response*` targets: each input is
 `which, flags, n, extra[n]` followed by response frames (cut by their own size
 field), so a recorded response prefixed with the command's selector byte and

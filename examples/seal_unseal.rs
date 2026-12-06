@@ -65,7 +65,7 @@ fn main() -> Result<(), purecrypto_tpm::Error> {
         println!("unsealed:       {:?}", String::from_utf8_lossy(&out));
         assert_eq!(out, secret);
 
-        tpm.flush_context(sess.handle)?;
+        tpm.flush_context(sess.handle())?;
         tpm.flush_context(obj.handle)?;
         tpm.flush_context(parent.handle)?;
         Ok(())

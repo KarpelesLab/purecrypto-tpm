@@ -1199,7 +1199,7 @@ fn command_and_session_audit_digests() {
     // Session audit: audit one successful TPM2_Sign in an HMAC session, then
     // have the TPM sign that session's digest and recompute it host-side.
     let mut audit = tpm.start_hmac_session(Alg::SHA256).unwrap();
-    audit.attributes = audit.attributes.with(SessionAttributes::AUDIT);
+    audit.set_attributes(audit.attributes().with(SessionAttributes::AUDIT));
     let t = tpm
         .hash_with_ticket(b"audited", Alg::SHA256, Handle(rh::ENDORSEMENT))
         .unwrap();
@@ -1238,7 +1238,7 @@ fn command_and_session_audit_digests() {
             Handle(rh::ENDORSEMENT),
             ak.handle,
             ak.name.as_slice(),
-            audit.handle,
+            audit.handle(),
             b"",
             &SigScheme::Null,
             &mut Auth::Multi(vec![AuthEntry::Password(b""), AuthEntry::Password(b"")]),

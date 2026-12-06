@@ -135,7 +135,7 @@
 //! hashes from [`Command`](crate::command::Command), computed ahead of time.
 
 use alloc::string::String;
-#[cfg(any(test, feature = "std"))]
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -377,12 +377,12 @@ impl SaltKey {
 }
 
 /// A freshly generated session salt and its encryption to a [`SaltKey`].
-pub struct EncryptedSalt {
+pub(crate) struct EncryptedSalt {
     /// The plaintext salt (wiped on drop).
-    pub salt: Zeroizing<Vec<u8>>,
+    pub(crate) salt: Zeroizing<Vec<u8>>,
     /// The `TPM2B_ENCRYPTED_SECRET` payload (without its size prefix): a
     /// marshalled `TPMS_ECC_POINT` for ECC, the OAEP ciphertext for RSA.
-    pub encrypted: Vec<u8>,
+    pub(crate) encrypted: Vec<u8>,
 }
 
 impl SaltKey {
@@ -402,7 +402,10 @@ impl SaltKey {
     ///   the encrypted form is `Q_e` as a `TPMS_ECC_POINT`.
     /// * **RSA:** `salt` is `digestSize(nameAlg)` random bytes, encrypted with
     ///   RSAES-OAEP(nameAlg) under label `"SECRET\0"`.
-    pub fn encrypt_salt<R: RngCore + CryptoRng>(&self, rng: &mut R) -> Result<EncryptedSalt> {
+    pub(crate) fn encrypt_salt<R: RngCore + CryptoRng>(
+        &self,
+        rng: &mut R,
+    ) -> Result<EncryptedSalt> {
         let name_alg = self.name_alg();
         let n = crypto::digest_size(name_alg)?;
         match self {
@@ -443,24 +446,24 @@ impl SaltKey {
 /// The `tpmKey` of a salted session: a loaded key's handle, its Name and its
 /// public key material.
 #[derive(Clone, Copy, Debug)]
-pub struct SaltParams<'a> {
+pub(crate) struct SaltParams<'a> {
     /// The loaded key's handle.
-    pub handle: Handle,
+    pub(crate) handle: Handle,
     /// The key's Name (as returned by `CreatePrimary` / `Load`).
-    pub name: &'a [u8],
+    pub(crate) name: &'a [u8],
     /// The key's public part, to encrypt the salt to.
-    pub key: &'a SaltKey,
+    pub(crate) key: &'a SaltKey,
 }
 
 /// The `bind` entity of a bound session: its handle, Name and auth value.
 #[derive(Clone, Copy)]
-pub struct BindParams<'a> {
+pub(crate) struct BindParams<'a> {
     /// The bind entity's handle (an object, NV index or hierarchy).
-    pub handle: Handle,
+    pub(crate) handle: Handle,
     /// Its Name ([`permanent_name`] for a hierarchy).
-    pub name: &'a [u8],
+    pub(crate) name: &'a [u8],
     /// Its auth value.
-    pub auth: &'a [u8],
+    pub(crate) auth: &'a [u8],
 }
 
 impl core::fmt::Debug for BindParams<'_> {
@@ -491,15 +494,15 @@ impl core::fmt::Debug for BindParams<'_> {
 #[derive(Clone, Copy, Debug)]
 pub struct SessionOptions<'a> {
     /// The session hash (`authHash`).
-    pub hash_alg: Alg,
+    pub(crate) hash_alg: Alg,
     /// The parameter-encryption algorithm (`symmetric`).
-    pub cipher: SessionCipher,
+    pub(crate) cipher: SessionCipher,
     /// The attributes the returned [`Session`] starts with.
-    pub attributes: SessionAttributes,
+    pub(crate) attributes: SessionAttributes,
     /// The salting key, if the session is salted.
-    pub salt: Option<SaltParams<'a>>,
+    pub(crate) salt: Option<SaltParams<'a>>,
     /// The bind entity, if the session is bound.
-    pub bind: Option<BindParams<'a>>,
+    pub(crate) bind: Option<BindParams<'a>>,
 }
 
 impl<'a> SessionOptions<'a> {
@@ -554,15 +557,15 @@ impl<'a> SessionOptions<'a> {
 /// [`is_active`]: Session::is_active
 pub struct Session {
     /// The session handle returned by `TPM2_StartAuthSession`.
-    pub handle: Handle,
+    pub(crate) handle: Handle,
     /// The session's hash algorithm (`authHash`).
-    pub hash_alg: Alg,
+    pub(crate) hash_alg: Alg,
     /// The session's attribute bits applied to each command. Set
     /// [`SessionAttributes::DECRYPT`] / [`SessionAttributes::ENCRYPT`] here to
     /// request parameter encryption (the session needs a non-null
     /// [`SessionCipher`]); clear `continueSession` to have the TPM end the
     /// session after its next use.
-    pub attributes: SessionAttributes,
+    pub(crate) attributes: SessionAttributes,
     /// The parameter-encryption algorithm fixed at session start.
     cipher: SessionCipher,
     /// KDFa-derived session key (empty for an unsalted, unbound session).
@@ -615,15 +618,15 @@ impl core::fmt::Debug for Session {
 }
 
 /// A command authorization-area entry to be marshalled into a request.
-pub struct AuthCommand {
+pub(crate) struct AuthCommand {
     /// The authorizing session (or `TPM_RS_PW`).
-    pub session_handle: Handle,
+    pub(crate) session_handle: Handle,
     /// `nonceCaller` (empty for a password authorization).
-    pub nonce_caller: Vec<u8>,
+    pub(crate) nonce_caller: Vec<u8>,
     /// Session attributes for this command.
-    pub attributes: SessionAttributes,
+    pub(crate) attributes: SessionAttributes,
     /// The HMAC (or, for a password authorization, the auth value).
-    pub hmac: Vec<u8>,
+    pub(crate) hmac: Vec<u8>,
 }
 
 impl AuthCommand {
@@ -637,13 +640,13 @@ impl AuthCommand {
 }
 
 /// A response authorization-area entry parsed from a reply.
-pub struct AuthResponse {
+pub(crate) struct AuthResponse {
     /// The fresh `nonceTPM`.
-    pub nonce_tpm: Vec<u8>,
+    pub(crate) nonce_tpm: Vec<u8>,
     /// Session attributes echoed by the TPM.
-    pub attributes: SessionAttributes,
+    pub(crate) attributes: SessionAttributes,
     /// The response HMAC (empty for a password authorization).
-    pub hmac: Vec<u8>,
+    pub(crate) hmac: Vec<u8>,
 }
 
 /// TPM-stored auth values have trailing zero octets removed (Part 1, §19.6.4
@@ -679,7 +682,7 @@ impl Session {
     /// nonces and `cpHash` binding). The session starts with no
     /// parameter-encryption cipher; see [`with_cipher`](Self::with_cipher).
     #[allow(clippy::too_many_arguments)] // mirrors StartAuthSession's own inputs
-    pub fn new(
+    pub(crate) fn new(
         handle: Handle,
         hash_alg: Alg,
         nonce_tpm: Vec<u8>,
@@ -730,13 +733,37 @@ impl Session {
     /// session does not apply to it (the TPM clears `isBound` for policy
     /// sessions; ms-tpm-20-ref `SessionProcess.c`), so the bind fingerprint
     /// is dropped here.
-    pub fn with_type(mut self, session_type: SessionType) -> Self {
+    pub(crate) fn with_type(mut self, session_type: SessionType) -> Self {
         self.session_type = session_type;
         if session_type.is_policy() {
             self.bound_entity.zeroize();
             self.bound_entity = Vec::new();
         }
         self
+    }
+
+    /// The session handle returned by `TPM2_StartAuthSession`.
+    pub fn handle(&self) -> Handle {
+        self.handle
+    }
+
+    /// The session's hash algorithm (`authHash`).
+    pub fn hash_alg(&self) -> Alg {
+        self.hash_alg
+    }
+
+    /// The session's attribute bits applied to each command.
+    pub fn attributes(&self) -> SessionAttributes {
+        self.attributes
+    }
+
+    /// Sets the attribute bits applied to each following command. Set
+    /// [`SessionAttributes::DECRYPT`] / [`SessionAttributes::ENCRYPT`] to
+    /// request parameter encryption (the session needs a non-null
+    /// [`SessionCipher`]); clear `continueSession` to have the TPM end the
+    /// session after its next use.
+    pub fn set_attributes(&mut self, attributes: SessionAttributes) {
+        self.attributes = attributes;
     }
 
     /// The session type.
@@ -800,7 +827,7 @@ impl Session {
 
     /// Records the parameter-encryption algorithm the session was started
     /// with (it must match the `symmetric` argument the TPM saw).
-    pub fn with_cipher(mut self, cipher: SessionCipher) -> Self {
+    pub(crate) fn with_cipher(mut self, cipher: SessionCipher) -> Self {
         self.cipher = cipher;
         self
     }
@@ -841,6 +868,7 @@ impl Session {
     /// For a policy session the authValue is appended only after
     /// `TPM2_PolicyAuthValue` / `TPM2_PolicyPassword`; see
     /// [`include_auth`](Self::include_auth).
+    #[cfg(test)]
     pub(crate) fn hmac_key(&self, auth: Option<(&[u8], &[u8])>) -> Zeroizing<Vec<u8>> {
         let include = self.include_auth(auth);
         self.hmac_key_with(include, auth.map_or(&[][..], |(a, _)| a))
@@ -972,12 +1000,12 @@ impl Session {
     /// Produces the command authorization entry for a command whose `cpHash`
     /// is given, authorizing object `object_name` with `auth_value`.
     ///
-    /// `nonce_caller` must be supplied by the caller (use `Session::fresh_nonce`
-    /// under `std`); it is recorded for response verification. This is the
+    /// `nonce_caller` must be supplied by the caller; it is recorded for response verification. This is the
     /// single-session building block; [`Tpm`](crate::Tpm) commands use it
     /// internally and also handle multi-session nonce rules and parameter
     /// encryption.
-    pub fn command_auth(
+    #[cfg(test)]
+    pub(crate) fn command_auth(
         &mut self,
         cp_hash: &[u8],
         auth_value: &[u8],
@@ -994,7 +1022,8 @@ impl Session {
 
     /// Verifies a response authorization entry against `rp_hash` and absorbs
     /// the new `nonceTPM`. Returns [`Error::Protocol`] on HMAC mismatch.
-    pub fn verify_response(
+    #[cfg(test)]
+    pub(crate) fn verify_response(
         &mut self,
         rp_hash: &[u8],
         auth_value: &[u8],
@@ -1124,17 +1153,6 @@ impl Session {
             )));
         }
         Ok(())
-    }
-
-    /// A fresh `nonceCaller` of the session-hash's digest length, drawn from
-    /// the OS CSPRNG.
-    #[cfg(feature = "std")]
-    pub fn fresh_nonce(&self) -> Result<Vec<u8>> {
-        use purecrypto::rng::OsRng;
-        let n = crypto::digest_size(self.hash_alg)?;
-        let mut buf = vec![0u8; n];
-        OsRng.fill_bytes(&mut buf);
-        Ok(buf)
     }
 }
 

@@ -490,8 +490,8 @@ fn nonce_chain_and_continue_session() {
     assert_eq!(out, secret);
 
     // Last use without continueSession: the TPM ends the session.
-    s.attributes = SessionAttributes::empty().with(SessionAttributes::ENCRYPT);
-    let handle = s.handle;
+    s.set_attributes(SessionAttributes::empty().with(SessionAttributes::ENCRYPT));
+    let handle = s.handle();
     let out = tpm
         .unseal(
             obj,

@@ -50,7 +50,10 @@ fn main() -> Result<(), purecrypto_tpm::Error> {
                     .with(SessionAttributes::DECRYPT | SessionAttributes::ENCRYPT),
             );
         let mut sess = tpm.start_session(&opts)?;
-        println!("salted session: {:?} (AES-128-CFB both ways)", sess.handle);
+        println!(
+            "salted session: {:?} (AES-128-CFB both ways)",
+            sess.handle()
+        );
 
         // TPM2_Create: the TPM2B_SENSITIVE_CREATE (auth value + secret) is
         // the first parameter, so `decrypt` encrypts it. The session also

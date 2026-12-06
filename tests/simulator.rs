@@ -177,7 +177,7 @@ fn seal_unseal_hmac_session() {
         .expect("unseal over HMAC session");
     assert_eq!(out, secret);
 
-    tpm.flush_context(session.handle).expect("flush session");
+    tpm.flush_context(session.handle()).expect("flush session");
     tpm.flush_context(obj.handle).expect("flush obj");
     tpm.flush_context(parent.handle).expect("flush parent");
 }

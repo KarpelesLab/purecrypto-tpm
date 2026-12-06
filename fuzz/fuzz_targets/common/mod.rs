@@ -160,7 +160,7 @@ pub fn nv_index(t: NvType) -> NvIndex {
 
 /// A fixed session with a non-empty session key (bound auth + salt).
 pub fn session(kind: SessionType, attrs: SessionAttributes, cipher: SessionCipher) -> Session {
-    Session::new(
+    purecrypto_tpm::__fuzz::session(
         Handle(0x0300_0000),
         Alg::SHA256,
         vec![0x11; 32],
@@ -169,10 +169,10 @@ pub fn session(kind: SessionType, attrs: SessionAttributes, cipher: SessionCiphe
         b"bind",
         &[],
         b"salt",
+        cipher,
+        kind,
     )
     .expect("valid session")
-    .with_cipher(cipher)
-    .with_type(kind)
 }
 
 /// Exercises `Display`/`Debug` of an error (cheap, and they format

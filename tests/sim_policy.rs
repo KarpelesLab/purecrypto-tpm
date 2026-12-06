@@ -871,7 +871,7 @@ fn bound_and_salted_policy_sessions() {
         )
         .unwrap();
     tpm.policy_auth_value(&mut s).unwrap();
-    s.attributes = SessionAttributes::continue_session();
+    s.set_attributes(SessionAttributes::continue_session());
     let out = tpm
         .unseal(
             obj,

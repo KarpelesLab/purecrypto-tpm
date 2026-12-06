@@ -143,10 +143,11 @@ fn session_info(attest: &Attest) -> (bool, Vec<u8>) {
 
 fn audit_session(tpm: &mut Sim, extra_attrs: u8) -> Session {
     let mut s = tpm.start_hmac_session(Alg::SHA256).expect("start session");
-    s.attributes = s
-        .attributes
-        .with(SessionAttributes::AUDIT)
-        .with(extra_attrs);
+    s.set_attributes(
+        s.attributes()
+            .with(SessionAttributes::AUDIT)
+            .with(extra_attrs),
+    );
     s
 }
 
@@ -197,7 +198,7 @@ fn session_audit_through_authorizing_session() {
     }
     assert_ne!(audit.audit_digest(), Some(first.as_slice()));
 
-    let report = session_report(&mut tpm, &ak, audit.handle);
+    let report = session_report(&mut tpm, &ak, audit.handle());
     audit
         .check_audit_attestation(&report)
         .expect("report matches the host-tracked digest");
@@ -240,7 +241,7 @@ fn session_audit_through_extra_session() {
         .with_extra(&mut audit),
     );
     assert!(audit.audit_digest().is_some());
-    let report = session_report(&mut tpm, &ak, audit.handle);
+    let report = session_report(&mut tpm, &ak, audit.handle());
     audit
         .check_audit_attestation(&report)
         .expect("extra session");
@@ -274,7 +275,7 @@ fn session_audit_through_extra_session() {
         }
         .with_extra(&mut audit),
     );
-    let report = session_report(&mut tpm, &ak, audit.handle);
+    let report = session_report(&mut tpm, &ak, audit.handle());
     audit
         .check_audit_attestation(&report)
         .expect("encrypting audit session");
@@ -297,7 +298,7 @@ fn session_audit_exclusive_and_reset() {
     audited_hmac(&mut tpm, &key, b"one", &mut pw().with_extra(&mut audit));
     assert!(audit.audit_exclusive());
     // Still exclusive: the next command is audited by the session too.
-    audit.attributes = audit.attributes.with(SessionAttributes::AUDIT_EXCLUSIVE);
+    audit.set_attributes(audit.attributes().with(SessionAttributes::AUDIT_EXCLUSIVE));
     audited_hmac(&mut tpm, &key, b"two", &mut pw().with_extra(&mut audit));
     assert!(audit.audit_exclusive());
 
@@ -322,10 +323,12 @@ fn session_audit_exclusive_and_reset() {
 
     // Without auditExclusive the command is audited; the response reports
     // the session as no longer exclusive, and so does the signed report.
-    audit.attributes = SessionAttributes(audit.attributes.0 & !SessionAttributes::AUDIT_EXCLUSIVE);
+    audit.set_attributes(SessionAttributes(
+        audit.attributes().0 & !SessionAttributes::AUDIT_EXCLUSIVE,
+    ));
     audited_hmac(&mut tpm, &key, b"three", &mut pw().with_extra(&mut audit));
     assert!(!audit.audit_exclusive());
-    let report = session_report(&mut tpm, &ak, audit.handle);
+    let report = session_report(&mut tpm, &ak, audit.handle());
     audit
         .check_audit_attestation(&report)
         .expect("non-exclusive");
@@ -333,12 +336,14 @@ fn session_audit_exclusive_and_reset() {
 
     // auditReset restarts the digest from zeros and makes the session
     // exclusive again.
-    audit.attributes = audit.attributes.with(SessionAttributes::AUDIT_RESET);
+    audit.set_attributes(audit.attributes().with(SessionAttributes::AUDIT_RESET));
     audited_hmac(&mut tpm, &key, b"four", &mut pw().with_extra(&mut audit));
     assert!(audit.audit_exclusive());
-    audit.attributes = SessionAttributes(audit.attributes.0 & !SessionAttributes::AUDIT_RESET);
+    audit.set_attributes(SessionAttributes(
+        audit.attributes().0 & !SessionAttributes::AUDIT_RESET,
+    ));
     let reset_digest = audit.audit_digest().unwrap().to_vec();
-    let report = session_report(&mut tpm, &ak, audit.handle);
+    let report = session_report(&mut tpm, &ak, audit.handle());
     audit.check_audit_attestation(&report).expect("after reset");
     assert_eq!(session_info(&report).1, reset_digest);
 
@@ -368,8 +373,8 @@ fn audit_attribute_misuse_is_rejected_host_side() {
         SessionAttributes::AUDIT_RESET,
         SessionAttributes::AUDIT_EXCLUSIVE,
     ] {
-        let saved = a.attributes;
-        a.attributes = a.attributes.with(bit);
+        let saved = a.attributes();
+        a.set_attributes(a.attributes().with(bit));
         let err = tpm
             .hmac(
                 key.handle,
@@ -380,11 +385,11 @@ fn audit_attribute_misuse_is_rejected_host_side() {
             )
             .unwrap_err();
         assert!(matches!(err, Error::Usage(_)), "{err:?}");
-        a.attributes = saved;
+        a.set_attributes(saved);
     }
 
     // Two audit sessions in one command.
-    a.attributes = a.attributes.with(SessionAttributes::AUDIT);
+    a.set_attributes(a.attributes().with(SessionAttributes::AUDIT));
     let err = tpm
         .hmac(
             key.handle,

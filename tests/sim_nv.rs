@@ -364,7 +364,7 @@ fn hmac_round_trip(handle: u32, auth_handle: NvAuthHandle, index_auth: &[u8], hm
         assert_eq!(back, expect);
     }
     assert_synced(&mut tpm, &idx);
-    tpm.flush_context(session.handle).expect("flush session");
+    tpm.flush_context(session.handle()).expect("flush session");
 
     // Undefine over an HMAC session too: owner auth, both Names in cpHash.
     let mut session = tpm.start_hmac_session(Alg::SHA256).expect("session");
@@ -377,7 +377,7 @@ fn hmac_round_trip(handle: u32, auth_handle: NvAuthHandle, index_auth: &[u8], hm
         },
     )
     .expect("hmac undefine");
-    tpm.flush_context(session.handle).expect("flush session");
+    tpm.flush_context(session.handle()).expect("flush session");
     assert!(tpm.nv_read_public(idx.handle()).is_err());
 }
 

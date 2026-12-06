@@ -355,7 +355,7 @@ fn object_change_auth_then_use_new_auth() {
             },
         )
         .expect("object_change_auth");
-    tpm.flush_context(session.handle).expect("flush session");
+    tpm.flush_context(session.handle()).expect("flush session");
     tpm.flush_context(obj.handle).expect("flush old copy");
 
     let obj2 = tpm

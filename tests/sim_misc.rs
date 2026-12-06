@@ -250,7 +250,7 @@ fn pcr_event_with_hmac_session() {
         },
     )
     .expect("pcr_reset over HMAC session");
-    tpm.flush_context(sess.handle).unwrap();
+    tpm.flush_context(sess.handle()).unwrap();
 }
 
 /// `list_handles(ht::LOADED_SESSION)` reports policy sessions (handle type
@@ -264,7 +264,7 @@ fn list_handles_includes_policy_sessions() {
     let opts = SessionOptions::new(Alg::SHA256);
     let policy = tpm.start_policy_session(&opts).expect("policy session");
     let hmac = tpm.start_session(&opts).expect("hmac session");
-    let (ph, hh) = (policy.handle, hmac.handle);
+    let (ph, hh) = (policy.handle(), hmac.handle());
     assert_eq!(ph.handle_type(), 0x03);
     assert_eq!(hh.handle_type(), 0x02);
 

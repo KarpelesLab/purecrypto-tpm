@@ -35,6 +35,11 @@ device = ["std"]
 # Microsoft simulator (ms-tpm-20-ref / swtpm `--tpm2`) TCP transport (implies `std`).
 simulator = ["std"]
 
+# `cfg(fuzzing)` (set by `cargo fuzz`) exposes the harness hooks in
+# `__fuzz`; it is not a user-facing configuration.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [dependencies]
 # Sibling pure-Rust crypto toolkit. We use SHA-2 (object Names, cpHash/rpHash,
 # policy digests), HMAC (HMAC sessions), AES-CFB (parameter encryption), the

@@ -214,7 +214,7 @@ fuzz_target!(|data: &[u8]| {
         }
         10 => {
             if let Ok(k) = SaltKey::try_from(&key) {
-                let _ = k.encrypt_salt(&mut FixedRng(p.u8() | 1));
+                let _ = purecrypto_tpm::__fuzz::encrypt_salt(&k, &mut FixedRng(p.u8() | 1));
             }
         }
         11 => {

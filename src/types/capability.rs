@@ -355,8 +355,10 @@ impl TpmPropertyList {
         })
     }
 
-    /// `TPM_PT_VENDOR_STRING_1..4` decoded as text (absent words count as
-    /// empty; see [`vendor_string_from_words`]).
+    /// `TPM_PT_VENDOR_STRING_1..4` decoded as text: each word carries four
+    /// big-endian ASCII octets (Part 2, §6.13); absent words count as empty,
+    /// NULs are dropped, other non-printable octets become `?`, and trailing
+    /// whitespace is trimmed.
     pub fn vendor_string(&self) -> String {
         vendor_string_from_words(&[
             self.get(pt::VENDOR_STRING_1).unwrap_or(0),
@@ -371,7 +373,7 @@ impl TpmPropertyList {
 /// big-endian ASCII octets, with unused octets zero (Part 2, §6.13). NULs are
 /// dropped, other non-printable octets become `?`, and trailing whitespace is
 /// trimmed.
-pub fn vendor_string_from_words(words: &[u32]) -> String {
+pub(crate) fn vendor_string_from_words(words: &[u32]) -> String {
     let mut s = String::new();
     for w in words {
         for b in w.to_be_bytes() {

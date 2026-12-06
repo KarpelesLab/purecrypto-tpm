@@ -105,6 +105,57 @@ mod crypto;
 mod tpm;
 
 pub use error::{Error, Result, TpmRc};
+
+/// Hooks for the `fuzz/` harness, compiled only under `--cfg fuzzing` (which
+/// `cargo fuzz` sets). Not part of the API: no stability promise.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod __fuzz {
+    use alloc::vec::Vec;
+
+    use crate::session::{SaltKey, Session, SessionCipher, SessionType};
+    use crate::types::attributes::SessionAttributes;
+    use crate::types::constants::Alg;
+    use crate::types::handles::Handle;
+
+    /// A session with chosen nonces, bind entity and salt, so a harness can
+    /// compute the matching session key and response HMACs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn session(
+        handle: Handle,
+        hash_alg: Alg,
+        nonce_tpm: Vec<u8>,
+        nonce_caller: Vec<u8>,
+        attributes: SessionAttributes,
+        bind_auth: &[u8],
+        bind_name: &[u8],
+        salt: &[u8],
+        cipher: SessionCipher,
+        session_type: SessionType,
+    ) -> crate::Result<Session> {
+        Ok(Session::new(
+            handle,
+            hash_alg,
+            nonce_tpm,
+            nonce_caller,
+            attributes,
+            bind_auth,
+            bind_name,
+            salt,
+        )?
+        .with_cipher(cipher)
+        .with_type(session_type))
+    }
+
+    /// [`SaltKey`] salt encryption: `(salt, encrypted salt)`.
+    pub fn encrypt_salt<R: purecrypto::rng::RngCore + purecrypto::rng::CryptoRng>(
+        key: &SaltKey,
+        rng: &mut R,
+    ) -> crate::Result<(Vec<u8>, Vec<u8>)> {
+        let es = key.encrypt_salt(rng)?;
+        Ok((es.salt.to_vec(), es.encrypted))
+    }
+}
 pub use session::Session;
 pub use tpm::{Auth, AuthEntry, Tpm};
 

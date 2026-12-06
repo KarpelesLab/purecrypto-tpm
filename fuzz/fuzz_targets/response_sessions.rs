@@ -155,7 +155,7 @@ fn make_session(p: &mut Picker<'_>, handle: u32, allow_policy: bool) -> (Session
     let salt = p.bytes(16);
     let nonce_tpm = p.bytes(64).to_vec();
     let nonce_caller = vec![0x22; digest_len(hash)];
-    let s = Session::new(
+    let s = purecrypto_tpm::__fuzz::session(
         Handle(handle),
         hash,
         nonce_tpm.clone(),
@@ -164,10 +164,10 @@ fn make_session(p: &mut Picker<'_>, handle: u32, allow_policy: bool) -> (Session
         bind_auth,
         bind_name,
         salt,
+        cipher,
+        kind,
     )
-    .expect("hash algorithms are valid")
-    .with_cipher(cipher)
-    .with_type(kind);
+    .expect("hash algorithms are valid");
     let key = if strip(bind_auth).is_empty() && salt.is_empty() {
         Vec::new()
     } else {
