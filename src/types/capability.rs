@@ -427,6 +427,7 @@ pub struct FirmwareVersion {
 mod tests {
     use super::*;
     use crate::marshal::Marshal;
+    use alloc::string::ToString;
 
     fn page(more: u8, capability: u32, body: &[u8]) -> Vec<u8> {
         let mut v = alloc::vec![more];
