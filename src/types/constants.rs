@@ -95,6 +95,25 @@ pub mod cc {
     pub const NV_READ_LOCK: u32 = 0x0000_014F;
     /// `TPM2_NV_ReadPublic`.
     pub const NV_READ_PUBLIC: u32 = 0x0000_0169;
+    // --- object model / object lifecycle (context & hierarchy commands) ---
+    /// `TPM2_EvictControl`.
+    pub const EVICT_CONTROL: u32 = 0x0000_0120;
+    /// `TPM2_Clear`.
+    pub const CLEAR: u32 = 0x0000_0126;
+    /// `TPM2_HierarchyChangeAuth`.
+    pub const HIERARCHY_CHANGE_AUTH: u32 = 0x0000_0129;
+    /// `TPM2_ObjectChangeAuth`.
+    pub const OBJECT_CHANGE_AUTH: u32 = 0x0000_0150;
+    /// `TPM2_ContextLoad`.
+    pub const CONTEXT_LOAD: u32 = 0x0000_0161;
+    /// `TPM2_ContextSave`.
+    pub const CONTEXT_SAVE: u32 = 0x0000_0162;
+    /// `TPM2_LoadExternal`.
+    pub const LOAD_EXTERNAL: u32 = 0x0000_0167;
+    /// `TPM2_ReadPublic`.
+    pub const READ_PUBLIC: u32 = 0x0000_0173;
+    /// `TPM2_CreateLoaded`.
+    pub const CREATE_LOADED: u32 = 0x0000_0191;
 }
 
 /// `TPM_CAP` — capability groups for `TPM2_GetCapability`.
@@ -223,4 +242,31 @@ impl Unmarshal for Alg {
     fn unmarshal(r: &mut Reader<'_>) -> Result<Self> {
         Ok(Alg(r.u16()?))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Object model & object-lifecycle additions (TPMT_PUBLIC unions, context and
+// hierarchy commands). Kept as a separate block so concurrent additions merge
+// cleanly.
+// ---------------------------------------------------------------------------
+
+/// `TPM_ALG_ID` values used by the `TPMT_PUBLIC` parameter unions (Part 2,
+/// §6.3): extra symmetric ciphers and modes, the remaining asymmetric
+/// schemes, and the KDFs.
+#[allow(missing_docs)]
+impl Alg {
+    pub const MGF1: Alg = Alg(0x0007);
+    pub const SM4: Alg = Alg(0x0013);
+    pub const ECDAA: Alg = Alg(0x001A);
+    pub const SM2: Alg = Alg(0x001B);
+    pub const ECSCHNORR: Alg = Alg(0x001C);
+    pub const ECMQV: Alg = Alg(0x001D);
+    pub const KDF1_SP800_56A: Alg = Alg(0x0020);
+    pub const KDF2: Alg = Alg(0x0021);
+    pub const KDF1_SP800_108: Alg = Alg(0x0022);
+    pub const CAMELLIA: Alg = Alg(0x0026);
+    pub const CTR: Alg = Alg(0x0040);
+    pub const OFB: Alg = Alg(0x0041);
+    pub const CBC: Alg = Alg(0x0042);
+    pub const ECB: Alg = Alg(0x0044);
 }
