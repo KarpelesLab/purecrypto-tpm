@@ -130,6 +130,35 @@ impl Transport for SpiTpm {
 }
 ```
 
+## Stability
+
+The crate follows semver for 0.x: a breaking change bumps the minor version
+(0.2 to 0.3), a patch release only adds. Without a breaking change, a release
+may add:
+
+- fields to the `#[non_exhaustive]` structs (`Public`, `SensitiveCreate`, the
+  command results, …): read and assign their public fields, but build them
+  with `new(..)`, `Default` or a template, not a struct literal;
+- variants to the `#[non_exhaustive]` enums (`Error`, `Auth`, the scheme and
+  capability enums, …): match them with a `_` arm;
+- methods, including on the `Transport` trait (always with a default
+  implementation) and on the sealed `Marshal`/`Unmarshal` traits, which only
+  this crate implements;
+- modules, functions, types and constants.
+
+Commitments: the code-point newtypes expose their spec-sized integer (`Alg`,
+`Handle`, `TpmRc`, `ObjectAttributes`, `SessionAttributes`, `NvAttributes`, the
+capability attribute/manufacturer words, `x509::KeyUsage`); `Buffer` is a
+`Vec<u8>` and `PcrSelectionList` / `TpmPropertyList` are `Vec`s; every public
+type is `Send + Sync` (`Tpm<T>` when `T` is), and the existing `Copy`, `Eq`,
+`Hash` and `Default` impls stay (`tests/api.rs` checks them).
+
+The one public dependency is `purecrypto`, re-exported as
+`purecrypto_tpm::purecrypto`: its `rng::RngCore` and `rng::CryptoRng` traits
+bound the RNG arguments (`Tpm::with_rng`, `Tpm::set_rng`,
+`start_session_with_rng`, `credential::*_with_rng`), and `zeroize::Zeroizing`
+wraps the secret `Tpm::activate_credential` returns.
+
 ## Transports
 
 ```rust

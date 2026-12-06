@@ -61,6 +61,52 @@
 //! [`Transport`](transport::Transport) on bare metal. (The crate always needs
 //! `alloc`.)
 //!
+//! # Stability
+//!
+//! The crate follows semver for 0.x: a breaking change bumps the minor
+//! version (0.2 to 0.3); a patch release only adds. These can grow without a
+//! breaking change, so code should leave room for them:
+//!
+//! * **Fields** of the `#[non_exhaustive]` structs (`Public`,
+//!   `SensitiveCreate`, the command results, …). Their fields are public to
+//!   read and assign, but build them with their constructor (`new`,
+//!   `Default`, the templates), not a struct literal.
+//! * **Variants** of the `#[non_exhaustive]` enums ([`Error`], [`Auth`],
+//!   the scheme and capability enums, …): match them with a `_` arm.
+//! * **Methods**: inherent methods anywhere; methods of
+//!   [`Transport`](transport::Transport), which will always come with a
+//!   default implementation; methods of the sealed
+//!   [`Marshal`](marshal::Marshal) / [`Unmarshal`](marshal::Unmarshal) traits
+//!   (only this crate implements them).
+//! * New modules, functions, types and constants.
+//!
+//! These are commitments:
+//!
+//! * The code-point newtypes expose their integer, sized as the TPM
+//!   specification fixes it: [`Alg`](types::Alg), [`Handle`](types::Handle),
+//!   [`TpmRc`], [`ObjectAttributes`](types::ObjectAttributes),
+//!   [`SessionAttributes`](types::SessionAttributes),
+//!   [`NvAttributes`](types::NvAttributes), the `capability` attribute and
+//!   manufacturer words, and [`x509::KeyUsage`].
+//! * [`Buffer`](types::structures::Buffer) is a `Vec<u8>`,
+//!   [`PcrSelectionList`](types::structures::PcrSelectionList) and
+//!   [`TpmPropertyList`](types::capability::TpmPropertyList) are `Vec`s.
+//! * [`error::ArgKind`] is exhaustive: a format-one response code can only
+//!   name a handle, a parameter or a session.
+//! * The derives and auto traits in place: every public type is
+//!   `Send + Sync` (`Tpm<T>` when `T` is), and the `Copy`, `Eq`, `Hash` and
+//!   `Default` impls stay. The crate's `tests/api.rs` checks them.
+//!
+//! The only public dependency is [`purecrypto`], re-exported so you can name
+//! the exact version this crate uses: its
+//! [`RngCore`](purecrypto::rng::RngCore) and
+//! [`CryptoRng`](purecrypto::rng::CryptoRng) traits bound the RNG arguments
+//! ([`Tpm::with_rng`], [`Tpm::set_rng`], `Tpm::start_session_with_rng`, the
+//! `credential::*_with_rng` functions), and
+//! [`Zeroizing`](purecrypto::zeroize::Zeroizing) wraps the secret
+//! [`Tpm::activate_credential`] returns. A semver-incompatible `purecrypto`
+//! upgrade is a breaking release of this crate.
+//!
 // The OS transports only exist with their features; without them (e.g. a
 // `--no-default-features` doc build) point the links at docs.rs instead.
 #![cfg_attr(
@@ -105,6 +151,10 @@ mod crypto;
 mod tpm;
 
 pub use error::{Error, Result, TpmRc};
+
+/// The `purecrypto` version this crate is built on, whose RNG traits and
+/// `Zeroizing` appear in its API (see [Stability](crate#stability)).
+pub use purecrypto;
 
 /// Hooks for the `fuzz/` harness, compiled only under `--cfg fuzzing` (which
 /// `cargo fuzz` sets). Not part of the API: no stability promise.
