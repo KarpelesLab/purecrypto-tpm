@@ -79,11 +79,12 @@ jobs:
 
       # Drive the single simulated TPM serially: parallel tests would open
       # concurrent connections and interleave commands, which the TPM answers
-      # with TPM_RC_RETRY (0x922).
+      # with TPM_RC_RETRY (0x922). Every tests/*.rs binary that talks to the
+      # simulator (via tests/common) runs here.
       - name: Run integration tests
         env:
           PURECRYPTO_TPM_SIM: 127.0.0.1:2321
-        run: cargo test --test simulator -- --test-threads=1 --nocapture
+        run: cargo test --all-features --tests -- --test-threads=1 --nocapture
 
       - name: Stop swtpm
         if: always()
