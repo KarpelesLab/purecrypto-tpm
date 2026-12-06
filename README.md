@@ -64,8 +64,10 @@ crate is 0.x.
   ECDAA anonymous signing (`Commit` + `Sign`), EC-Schnorr,
   `RSA_Encrypt`/`Decrypt`, `EncryptDecrypt`, `EncryptDecrypt2`.
 - **Attestation**: `Quote`, `Certify`, `CertifyCreation`, `NV_Certify`
-  (contents and digest forms), `CertifyX509` (with `TBSCertificate`
-  reassembly), `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`,
+  (contents and digest forms), `CertifyX509` (with a typed DER builder
+  for the partial certificate — names, validity, keyUsage,
+  basicConstraints, key identifiers, raw extensions — and assembly of the
+  complete DER X.509 certificate), `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`,
   `SetCommandCodeAuditStatus`, with host-side tracking of session and command
   audit digests; host-side
   verification of signatures (RSASSA, RSA-PSS, ECDSA and EC-Schnorr on
@@ -84,9 +86,8 @@ crate is 0.x.
   any other command with `Command::new(..).with_handle(..).with_params(..)`.
   See the `session` module docs for the exact policy status.
 - Field upgrade (`FieldUpgradeStart`/`FieldUpgradeData`, `FirmwareRead`).
-- The attached-component and ACT commands. Full DAA verification against
-  an issuer credential (pairings on BN curves), and a DER encoder for
-  building `CertifyX509` partial certificates (the caller supplies the DER).
+- The attached-component and ACT commands, and full DAA verification
+  against an issuer credential (pairings on BN curves).
 - `Create` sends `outsideInfo` and `creationPCR` empty.
 - Transports: Linux character devices and the TCP simulator protocol only;
   no Windows TBS, no `tpm2-abrmd` D-Bus, no async API.
