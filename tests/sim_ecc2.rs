@@ -8,7 +8,9 @@
 //! exchanging with each other), since purecrypto 0.10 has no public
 //! full-point `[k]P` to compute it host-side. ECMQV is not run: libtpms's
 //! implementation is broken (see below). ECDAA and EC-Schnorr signatures and
-//! the `CertifyX509` signature are verified host-side.
+//! the `CertifyX509` signature are verified host-side; the complete
+//! `CertifyX509` certificates (ECC and RSA) are also parsed back and
+//! verified with purecrypto's X.509 code.
 //!
 //! Skipped unless `PURECRYPTO_TPM_SIM` names the simulator's data socket (see
 //! `tests/simulator.rs`). Every test flushes what it loads.
@@ -18,10 +20,14 @@ mod common;
 
 use common::connect;
 use purecrypto::cipher::{Aes128, Cfb};
+use purecrypto::der;
 use purecrypto::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
 use purecrypto::hash::{Digest, Sha256};
 use purecrypto::rng::OsRng;
+use purecrypto::rsa::BoxedRsaPublicKey;
+use purecrypto::x509::{AnyPublicKey, Certificate};
 use purecrypto_tpm::commands::CreatePrimaryResult;
+use purecrypto_tpm::commands::attest::CertifyX509Result;
 use purecrypto_tpm::commands::nv::NvAuthHandle;
 use purecrypto_tpm::transport::SimulatorTransport;
 use purecrypto_tpm::types::attest::Attested;
@@ -34,6 +40,7 @@ use purecrypto_tpm::types::structures::{
     AsymScheme, Buffer, Public, PublicId, PublicParms, SensitiveCreate, SymDefObject, ecc_curve,
 };
 use purecrypto_tpm::verify::{self, VerifyError};
+use purecrypto_tpm::x509::{KeyUsage, Name, PartialCertificate, X509Time};
 use purecrypto_tpm::{Auth, Error, Tpm};
 
 type Sim = Tpm<SimulatorTransport>;
@@ -373,63 +380,95 @@ fn ecschnorr_sign_verify() {
 // CertifyX509
 // ---------------------------------------------------------------------------
 
-/// A DER TLV (lengths below 64 KiB).
-fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut v = vec![tag];
-    match content.len() {
-        n if n < 0x80 => v.push(n as u8),
-        n if n < 0x100 => v.extend_from_slice(&[0x81, n as u8]),
-        n => v.extend_from_slice(&[0x82, (n >> 8) as u8, n as u8]),
-    }
-    v.extend_from_slice(content);
-    v
-}
-
-/// `Name ::= SEQUENCE { SET { SEQUENCE { id-at-commonName, UTF8String } } }`.
-fn x509_name(cn: &str) -> Vec<u8> {
-    let atv = [tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0C, cn.as_bytes())].concat();
-    tlv(0x30, &tlv(0x31, &tlv(0x30, &atv)))
-}
-
-/// `issuer validity subject [3]{keyUsage: digitalSignature (critical)}`,
-/// optionally preceded by the `ecdsa-with-SHA256` algorithm identifier.
-fn partial_certificate(with_sig_alg: bool) -> Vec<u8> {
-    let validity = tlv(
-        0x30,
-        &[tlv(0x17, b"260101000000Z"), tlv(0x17, b"360101000000Z")].concat(),
-    );
-    // keyUsage ::= BIT STRING { digitalSignature (0) }: 03 02 07 80.
-    let key_usage = tlv(
-        0x30,
-        &[
-            tlv(0x06, &[0x55, 0x1D, 0x0F]),
-            tlv(0x01, &[0xFF]),
-            tlv(0x04, &tlv(0x03, &[0x07, 0x80])),
-        ]
-        .concat(),
-    );
-    let extensions = tlv(0xA3, &tlv(0x30, &key_usage));
-    let mut body = Vec::new();
-    if with_sig_alg {
-        body.extend(ecdsa_sha256_alg());
-    }
-    body.extend(x509_name("purecrypto-tpm test CA"));
-    body.extend(validity);
-    body.extend(x509_name("certified TPM key"));
-    body.extend(extensions);
-    tlv(0x30, &body)
-}
-
 /// `AlgorithmIdentifier { ecdsa-with-SHA256 }`.
-fn ecdsa_sha256_alg() -> Vec<u8> {
-    tlv(
-        0x30,
-        &tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]),
-    )
+const ECDSA_SHA256_ALG: &[u8] = &[
+    0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02,
+];
+
+/// `AlgorithmIdentifier { sha256WithRSAEncryption, NULL }`.
+const RSA_SHA256_ALG: &[u8] = &[
+    0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00,
+];
+
+const NOT_BEFORE_UNIX: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+
+/// `issuer validity subject [3]{keyUsage: digitalSignature (critical), …}`,
+/// optionally preceded by the signature algorithm identifier `sig_alg`.
+fn partial_certificate(sig_alg: Option<&[u8]>) -> PartialCertificate {
+    let mut b = PartialCertificate::builder()
+        .issuer(
+            &Name::new()
+                .country("US")
+                .organization("purecrypto-tpm")
+                .common_name("purecrypto-tpm test CA"),
+        )
+        .validity(
+            X509Time::from_unix(NOT_BEFORE_UNIX).unwrap(),
+            X509Time::NO_WELL_DEFINED_EXPIRATION,
+        )
+        .subject(&Name::new().common_name("certified TPM key"))
+        .key_usage(KeyUsage::DIGITAL_SIGNATURE)
+        .subject_key_identifier(&[0x5A; 20])
+        .authority_key_identifier(&[0xA5; 20]);
+    if let Some(alg) = sig_alg {
+        b = b.signature_algorithm(alg);
+    }
+    b.build().expect("partial certificate")
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The two passwords `CertifyX509` takes (object, then signing key).
+fn two_pw() -> Auth<'static> {
+    Auth::Multi(vec![
+        purecrypto_tpm::AuthEntry::Password(b""),
+        purecrypto_tpm::AuthEntry::Password(b""),
+    ])
+}
+
+/// A TPM public key as purecrypto's X.509 key type.
+fn any_public(public: &Public) -> AnyPublicKey {
+    if let Some(k) = public.ecc_public_key() {
+        assert_eq!(k.curve, ecc_curve::NIST_P256);
+        let sec1 = [&[0x04][..], k.x, k.y].concat();
+        AnyPublicKey::Ecdsa(BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &sec1).unwrap())
+    } else {
+        let k = public.rsa_public_key().expect("ECC or RSA key");
+        let pkcs1 = der::encode_sequence(
+            &[
+                der::encode_integer(k.modulus),
+                der::encode_integer(&k.exponent.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        AnyPublicKey::Rsa(BoxedRsaPublicKey::from_pkcs1_der(&pkcs1).unwrap())
+    }
+}
+
+/// Runs `CertifyX509`, or `None` if the TPM does not implement it.
+fn certify_x509(
+    tpm: &mut Sim,
+    object: &CreatePrimaryResult,
+    signer: &CreatePrimaryResult,
+    partial: &PartialCertificate,
+) -> Option<CertifyX509Result> {
+    match tpm.certify_x509(
+        object.handle,
+        object.name.as_slice(),
+        signer.handle,
+        signer.name.as_slice(),
+        &SigScheme::Null,
+        partial.as_der(),
+        &mut two_pw(),
+    ) {
+        Err(Error::Tpm(rc)) if rc.base().raw() == RC_COMMAND_CODE => {
+            eprintln!("CertifyX509 not implemented; skipping");
+            None
+        }
+        r => Some(r.expect("CertifyX509")),
+    }
 }
 
 #[test]
@@ -444,26 +483,13 @@ fn certify_x509_verifies_host_side() {
     let object_x = object_key.ecc_public_key().unwrap().x.to_vec();
 
     for with_sig_alg in [false, true] {
-        let partial = partial_certificate(with_sig_alg);
-        let res = match tpm.certify_x509(
-            object.handle,
-            object.name.as_slice(),
-            ak.handle,
-            ak.name.as_slice(),
-            &SigScheme::Null,
-            &partial,
-            &mut Auth::Multi(vec![
-                purecrypto_tpm::AuthEntry::Password(b""),
-                purecrypto_tpm::AuthEntry::Password(b""),
-            ]),
-        ) {
-            Err(Error::Tpm(rc)) if rc.base().raw() == RC_COMMAND_CODE => {
-                eprintln!("CertifyX509 not implemented; skipping");
-                break;
-            }
-            r => r.expect("CertifyX509"),
+        let partial = partial_certificate(with_sig_alg.then_some(ECDSA_SHA256_ALG));
+        let Some(res) = certify_x509(&mut tpm, &object, &ak, &partial) else {
+            break;
         };
-        let tbs = res.tbs_certificate(&partial).expect("reassemble TBS");
+        let tbs = res
+            .tbs_certificate(partial.as_der())
+            .expect("reassemble TBS");
         assert_eq!(sha256(&tbs), res.tbs_digest.as_slice(), "tbsDigest");
         verify::verify_signature(&ak_public, &tbs, &res.signature)
             .expect("host verification of the TBSCertificate signature");
@@ -471,9 +497,9 @@ fn certify_x509_verifies_host_side() {
         // The TPM put the certified key in subjectPublicKeyInfo, and the
         // signature algorithm it used.
         assert!(contains(&res.added_to_certificate.0, &object_x));
-        assert!(contains(&tbs, &ecdsa_sha256_alg()));
+        assert!(contains(&tbs, ECDSA_SHA256_ALG));
         assert_eq!(
-            contains(&res.added_to_certificate.0, &ecdsa_sha256_alg()),
+            contains(&res.added_to_certificate.0, ECDSA_SHA256_ALG),
             !with_sig_alg
         );
         let mut tampered = tbs.clone();
@@ -487,6 +513,149 @@ fn certify_x509_verifies_host_side() {
 
     tpm.flush_context(object.handle).unwrap();
     tpm.flush_context(ak.handle).unwrap();
+}
+
+/// Certifies an `object_template` key with a `signer_template` key, builds
+/// the complete certificate and checks it: its structure, the signature
+/// (host-side with `verify`, and through purecrypto's X.509 parser), the
+/// fields from the partial certificate and the certified public key.
+fn full_certificate(
+    tpm: &mut Sim,
+    signer_template: &Public,
+    object_template: &Public,
+    sig_alg: &[u8],
+) {
+    let signer = primary(tpm, signer_template);
+    let signer_public = signer.public_area().unwrap();
+    let object = primary(tpm, object_template);
+    let object_public = object.public_area().unwrap();
+    let partial = partial_certificate(None);
+
+    let Some(res) = certify_x509(tpm, &object, &signer, &partial) else {
+        tpm.flush_context(object.handle).unwrap();
+        tpm.flush_context(signer.handle).unwrap();
+        return;
+    };
+    let tbs = res.tbs_certificate(partial.as_der()).unwrap();
+    let cert = res.certificate(partial.as_der()).expect("certificate");
+
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, BIT STRING }.
+    let mut r = der::Reader::new(&cert);
+    let mut c = r.read_sequence().unwrap();
+    r.finish().unwrap();
+    assert_eq!(c.read_element().unwrap(), tbs.as_slice());
+    assert_eq!(c.read_element().unwrap(), sig_alg);
+    let sig_value = c.read_bit_string().unwrap();
+    c.finish().unwrap();
+    match &res.signature {
+        Signature::Ecdsa { r, s, .. } => {
+            // Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }.
+            let mut v = der::Reader::new(sig_value).read_sequence().unwrap();
+            let strip = |b: &[u8]| {
+                b.iter()
+                    .skip_while(|&&x| x == 0)
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                strip(v.read_unsigned_integer_bytes().unwrap()),
+                strip(r.as_slice())
+            );
+            assert_eq!(
+                strip(v.read_unsigned_integer_bytes().unwrap()),
+                strip(s.as_slice())
+            );
+            v.finish().unwrap();
+        }
+        Signature::RsaSsa { sig, .. } => assert_eq!(sig_value, sig.as_slice()),
+        other => panic!("unexpected signature {other:?}"),
+    }
+
+    // Host-side verification with this crate's helpers.
+    assert_eq!(sha256(&tbs), res.tbs_digest.as_slice());
+    verify::verify_signature(&signer_public, &tbs, &res.signature).expect("TBS signature");
+
+    // purecrypto's X.509 parser reads it back and verifies the signature
+    // over the certificate as a whole (DER signature encoding included).
+    let x = Certificate::from_der(cert.clone()).expect("parse certificate");
+    x.check_well_formed().expect("well-formed certificate");
+    x.verify_signature_with(&any_public(&signer_public))
+        .expect("certificate signature");
+    assert!(
+        x.verify_signature_with(&any_public(&object_public))
+            .is_err(),
+        "verifies with the wrong key"
+    );
+    let issuer = x.issuer().unwrap();
+    assert_eq!(
+        issuer.common_name.as_deref(),
+        Some("purecrypto-tpm test CA")
+    );
+    assert_eq!(issuer.organization.as_deref(), Some("purecrypto-tpm"));
+    assert_eq!(issuer.country.as_deref(), Some("US"));
+    assert_eq!(
+        x.subject().unwrap().common_name.as_deref(),
+        Some("certified TPM key")
+    );
+    let validity = x.validity().unwrap();
+    assert_eq!(validity.not_before.to_unix(), NOT_BEFORE_UNIX);
+    assert_eq!(validity.not_after.to_unix(), 253_402_300_799);
+    assert_eq!(x.key_usage().unwrap(), Some(0x80), "digitalSignature");
+    // The subjectPublicKeyInfo the TPM added is the certified object's key.
+    assert!(
+        x.subject_public_key_matches(&any_public(&object_public))
+            .unwrap()
+    );
+    assert!(
+        !x.subject_public_key_matches(&any_public(&signer_public))
+            .unwrap()
+    );
+
+    // A flipped signature bit no longer verifies.
+    let mut bad = cert.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    let bad = Certificate::from_der(bad).unwrap();
+    assert!(
+        bad.verify_signature_with(&any_public(&signer_public))
+            .is_err()
+    );
+
+    tpm.flush_context(object.handle).unwrap();
+    tpm.flush_context(signer.handle).unwrap();
+}
+
+#[test]
+fn certify_x509_full_certificate_ecc() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    full_certificate(
+        &mut tpm,
+        &Public::ecc_restricted_signing(Alg::SHA256),
+        &Public::ecc_signing(Alg::SHA256),
+        ECDSA_SHA256_ALG,
+    );
+}
+
+#[test]
+fn certify_x509_full_certificate_rsa() {
+    let Some((mut tpm, _guard)) = connect() else {
+        return;
+    };
+    full_certificate(
+        &mut tpm,
+        &Public::rsa_restricted_signing(Alg::SHA256),
+        &Public::rsa_signing(Alg::SHA256),
+        RSA_SHA256_ALG,
+    );
+    // An ECC key certified by an RSA signer.
+    full_certificate(
+        &mut tpm,
+        &Public::rsa_restricted_signing(Alg::SHA256),
+        &Public::ecc_signing(Alg::SHA256),
+        RSA_SHA256_ALG,
+    );
 }
 
 // ---------------------------------------------------------------------------

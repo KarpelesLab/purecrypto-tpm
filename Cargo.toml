@@ -48,6 +48,10 @@ simulator = ["std"]
 purecrypto = { version = "0.10", default-features = false, features = ["alloc", "hash", "cipher", "ec", "rsa", "rng", "der"] }
 
 [dev-dependencies]
+# purecrypto's X.509 parser, to read back and verify the certificates built
+# from `CertifyX509` in the simulator tests. `x509` adds only `der` on top of
+# the features above.
+purecrypto = { version = "0.10", default-features = false, features = ["x509"] }
 
 # The examples open the OS transports, so they need the default features.
 [[example]]
