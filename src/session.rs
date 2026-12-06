@@ -162,6 +162,7 @@ pub fn permanent_name(handle: Handle) -> Vec<u8> {
 /// `symmetric` (`TPMT_SYM_DEF`) argument of `TPM2_StartAuthSession` (Part 2,
 /// §11.1.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SessionCipher {
     /// `TPM_ALG_NULL`: the session cannot encrypt parameters.
     Null,
@@ -259,6 +260,7 @@ pub(crate) enum PolicyAuth {
 /// The fields mirror the key's `TPMT_PUBLIC`: its `nameAlg` (which sizes the
 /// salt and drives KDFe / OAEP), and its public point or modulus.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SaltKey {
     /// An ECC key (`TPM_ALG_ECC` with the `decrypt` attribute). The salt is
     /// shared by one-pass ECDH (Part 1 Annex C.6.1). Supported curves: NIST

@@ -46,6 +46,7 @@ const MAX_SESSIONS: usize = 3;
 /// Authorizing entries map positionally to the command's handles: the first
 /// one authorizes the first handle, and so on (Part 1, §18.2). HMAC entries are
 /// keyed by that handle's auth value and Name.
+#[non_exhaustive]
 pub enum Auth<'a> {
     /// No authorization area (`TPM_ST_NO_SESSIONS`).
     None,
@@ -70,6 +71,7 @@ pub enum Auth<'a> {
 }
 
 /// One entry of an [`Auth::Multi`] authorization area.
+#[non_exhaustive]
 pub enum AuthEntry<'a> {
     /// A password authorization of the next command handle.
     Password(&'a [u8]),

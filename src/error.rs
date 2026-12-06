@@ -114,6 +114,10 @@ impl fmt::Display for TpmRc {
 }
 
 /// Which kind of argument a format-one [`TpmRc`] refers to.
+///
+/// Deliberately exhaustive: a format-one response code (Part 2, §6.6.3)
+/// names a handle, a parameter or a session, and its bit layout has room
+/// for nothing else, so these three variants are all there can be.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArgKind {
     /// A command handle argument.
