@@ -34,13 +34,16 @@ crate is 0.x.
 - **Policy**: `PolicyPCR`, `PolicySecret`, `PolicySigned`, `PolicyAuthValue`,
   `PolicyPassword`, `PolicyCommandCode`, `PolicyOR`, `PolicyNV`,
   `PolicyLocality`, `PolicyCpHash`, `PolicyNameHash`, `PolicyNvWritten`,
-  `PolicyDuplicationSelect`, `PolicyAuthorize`, `PolicyGetDigest`,
+  `PolicyDuplicationSelect`, `PolicyAuthorize` (with real `VerifySignature`
+  tickets), `PolicyAuthorizeNV`, `PolicyTicket`, `PolicyCounterTimer`,
+  `PolicyTemplate`, `PolicyPhysicalPresence`, `PolicyGetDigest`,
   `PolicyRestart`; plus a host-side `PolicyBuilder` that computes the same
   digests without a TPM.
 - **Objects**: `CreatePrimary`, `Create`, `Load`, `CreateLoaded` (including
   derived objects), `Unseal`, `ReadPublic`, `ObjectChangeAuth`,
   `LoadExternal`, `ContextSave`/`ContextLoad`, `EvictControl`,
-  `FlushContext`; `HierarchyChangeAuth`, `Clear`; TCG EK and SRK templates.
+  `FlushContext`; `HierarchyChangeAuth`, `Clear`,
+  `DictionaryAttackLockReset`/`Parameters`; TCG EK and SRK templates.
 - **NV storage**: define/undefine (including `UndefineSpaceSpecial`),
   read/write (chunked), counters, bit fields, extend indices, read/write/global
   locks, `NV_ChangeAuth`, with index Names kept in step automatically.
@@ -52,7 +55,9 @@ crate is 0.x.
   `EventSequenceComplete`, `HMAC`, `ECDH_KeyGen`/`ZGen`,
   `RSA_Encrypt`/`Decrypt`, `EncryptDecrypt2`.
 - **Attestation**: `Quote`, `Certify`, `CertifyCreation`, `NV_Certify`,
-  `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`; host-side
+  `GetTime`, `GetCommandAuditDigest`, `GetSessionAuditDigest`,
+  `SetCommandCodeAuditStatus`, with host-side tracking of session and command
+  audit digests; host-side
   verification of signatures (RSASSA, RSA-PSS, ECDSA on P-256/384/521),
   quotes (nonce, PCR selection, PCR digest), certifications and time
   attestations.
@@ -63,17 +68,12 @@ crate is 0.x.
 
 ### Not implemented yet
 
-- Policy assertions: `PolicyTicket`, `PolicyCounterTimer`,
-  `PolicyPhysicalPresence` (only on the host via `PolicyBuilder`),
-  `PolicyTemplate`, `PolicyAuthorizeNV`; `cpHash`-limited policies beyond
-  passing `cpHashA` through. See the `session` module docs for the exact
-  status of `PolicySigned` / `PolicyAuthorize` tickets.
-- Host-side tracking of a session's audit digest (the TPM's
-  `GetSessionAuditDigest` result can be verified, but not recomputed).
+- `cpHash`-limited policies beyond passing `cpHashA` through (no helper
+  computes a command's `cpHash` ahead of time). See the `session` module docs
+  for the exact policy status.
 - Hierarchy and platform administration: `HierarchyControl`,
   `SetPrimaryPolicy`, `ChangeEPS`/`ChangePPS`, `ClearControl`,
-  `DictionaryAttackLockReset`/`Parameters`, `PCR_Allocate`,
-  `PCR_SetAuthPolicy`/`SetAuthValue`, `SetCommandCodeAuditStatus`,
+  `PCR_Allocate`, `PCR_SetAuthPolicy`/`SetAuthValue`,
   `PP_Commands`, `ClockRateAdjust`, `FieldUpgrade*`.
 - ECDAA / SM2 two-phase key exchange (`Commit`, `EC_Ephemeral`,
   `ZGen_2Phase`), `CertifyX509`, `EncryptDecrypt` (v1; `EncryptDecrypt2` is

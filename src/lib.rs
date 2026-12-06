@@ -47,7 +47,7 @@
 //! storage, signing, quotes and certifications with host-side verification,
 //! credential activation and import. Not covered yet: some policy
 //! assertions (see [`session`]), hierarchy/platform administration
-//! (`HierarchyControl`, dictionary-attack, `PCR_Allocate`, …), ECDAA /
+//! (`HierarchyControl`, `PCR_Allocate`, …), ECDAA /
 //! two-phase key exchange, and transports beyond Linux devices and the TCP
 //! simulator. The API may still change between 0.x releases.
 //!

@@ -245,7 +245,7 @@ impl<T: Transport> Tpm<T> {
         )
     }
 
-    /// `TPM2_GetCommandAuditDigest` (Part 3, §18.5): have `sign_key` sign the
+    /// `TPM2_GetCommandAuditDigest` (Part 3, §18.6): have `sign_key` sign the
     /// TPM's command-audit digest and the digest of the list of audited
     /// command codes ([`CommandAuditInfo`]).
     ///
@@ -275,7 +275,7 @@ impl<T: Transport> Tpm<T> {
         )
     }
 
-    /// `TPM2_GetSessionAuditDigest` (Part 3, §18.6): have `sign_key` sign the
+    /// `TPM2_GetSessionAuditDigest` (Part 3, §18.5): have `sign_key` sign the
     /// audit digest of the session `session` (one that has been used with
     /// [`SessionAttributes::AUDIT`]), as a [`SessionAuditInfo`].
     ///
