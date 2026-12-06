@@ -93,6 +93,7 @@ pub mod session;
 pub mod transport;
 pub mod types;
 pub mod verify;
+pub mod x509;
 
 pub mod commands;
 pub mod credential;

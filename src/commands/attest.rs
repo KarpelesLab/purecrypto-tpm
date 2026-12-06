@@ -77,9 +77,9 @@ impl AttestResult {
 /// `partialCertificate` and [`added_to_certificate`](Self::added_to_certificate);
 /// [`tbs_certificate`](Self::tbs_certificate) reassembles it, and
 /// [`crate::verify::verify_signature`] over those bytes checks the
-/// signature. Wrapping the result into a complete `Certificate`
-/// (`SEQUENCE { tbs, signatureAlgorithm, BIT STRING signature }`, with the
-/// signature DER-encoded for ECDSA) is left to the caller.
+/// signature, and [`certificate`](Self::certificate) wraps everything into
+/// the complete DER `Certificate`. [`crate::x509::PartialCertificate`]
+/// builds the partial certificate.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct CertifyX509Result {
@@ -145,6 +145,21 @@ impl CertifyX509Result {
             out.extend_from_slice(e);
         }
         Ok(out)
+    }
+
+    /// The complete DER X.509 `Certificate` for the certified key (RFC 5280,
+    /// §4.1): the [`tbs_certificate`](Self::tbs_certificate) rebuilt from
+    /// `partial`, the `signatureAlgorithm` (a copy of the TBS `signature`
+    /// field) and the signature as a `BIT STRING`, DER `Ecdsa-Sig-Value`
+    /// encoded for ECDSA (and SM2), as is for RSA.
+    ///
+    /// Fails with [`Error::Usage`] if the signature cannot be expressed in a
+    /// certificate (ECDAA, EC-Schnorr, HMAC, none) or does not match the
+    /// certificate's signature algorithm. This does not verify the signature;
+    /// do that over [`tbs_certificate`](Self::tbs_certificate) with
+    /// [`crate::verify::verify_signature`] and the signing key's public area.
+    pub fn certificate(&self, partial: &[u8]) -> Result<Vec<u8>> {
+        crate::x509::certificate(&self.tbs_certificate(partial)?, &self.signature)
     }
 }
 
@@ -537,7 +552,9 @@ impl<T: Transport> Tpm<T> {
     /// extension equal to them). The TPM adds `version`, a `serialNumber`
     /// derived from the certificate contents and both keys' Names, and the
     /// object's `subjectPublicKeyInfo`, and signs the resulting
-    /// `TBSCertificate`; see [`CertifyX509Result::tbs_certificate`].
+    /// `TBSCertificate`; see [`CertifyX509Result::tbs_certificate`] and
+    /// [`CertifyX509Result::certificate`]. [`crate::x509::PartialCertificate`]
+    /// builds `partial_certificate`.
     ///
     /// Two handles need authorization, in this order: `object` (ADMIN role)
     /// and `sign_key` (USER role); see [`certify`](Tpm::certify) for the

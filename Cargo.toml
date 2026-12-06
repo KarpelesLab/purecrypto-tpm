@@ -45,7 +45,7 @@ simulator = ["std"]
 # Depend on the published crate. To co-develop against a local checkout, add a
 # `[patch.crates-io] purecrypto = { path = "../purecrypto" }` (kept out of the
 # committed manifest so CI and `cargo publish` use the release as-is).
-purecrypto = { version = "0.10", default-features = false, features = ["alloc", "hash", "cipher", "ec", "rsa", "rng"] }
+purecrypto = { version = "0.10", default-features = false, features = ["alloc", "hash", "cipher", "ec", "rsa", "rng", "der"] }
 
 [dev-dependencies]
 
