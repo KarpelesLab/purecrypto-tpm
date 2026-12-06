@@ -2,15 +2,16 @@
 //!
 //! Each command is a method on [`Tpm`](crate::Tpm), grouped into submodules by
 //! area: [`misc`] (startup, randomness, capability), [`pcr`] (PCR read/extend),
-//! [`session`] (start/flush authorization sessions) and [`object`] (the
-//! create / load / unseal object lifecycle). The methods marshal the parameter
-//! area, call [`Tpm::run`](crate::Tpm), and unmarshal the reply into the result
-//! types defined here.
+//! [`session`] (start/flush authorization sessions), [`object`] (the
+//! create / load / unseal object lifecycle) and [`nv`] (NV index storage).
+//! The methods marshal the parameter area, call [`Tpm::run`](crate::Tpm), and
+//! unmarshal the reply into the result types defined here.
 
 use crate::types::handles::Handle;
 use crate::types::structures::Buffer;
 
 pub mod misc;
+pub mod nv;
 pub mod object;
 pub mod pcr;
 pub mod session;
