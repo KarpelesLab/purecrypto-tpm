@@ -27,6 +27,7 @@ pub mod misc;
 pub mod nv;
 pub mod object;
 pub mod pcr;
+pub mod policy;
 pub mod session;
 pub mod sign;
 

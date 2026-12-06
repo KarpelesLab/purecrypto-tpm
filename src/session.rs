@@ -55,6 +55,59 @@
 //! encrypted (ECDH + KDFe for an ECC key, RSA-OAEP for an RSA key). The salt
 //! feeds the `sessionKey`, so an eavesdropper who knows no auth value still
 //! cannot derive the session's HMAC or encryption keys.
+//! [`SaltKey::try_from`] takes the key from a parsed [`Public`];
+//! [`SaltKey::from_public_checked`] also checks it against a trusted Name.
+//!
+//! # Policy sessions (§19.7)
+//!
+//! A session started as [`SessionType::Policy`] authorizes an entity when its
+//! `policyDigest`, built by the policy commands
+//! ([`crate::commands::policy`]), equals the entity's `authPolicy`. Its
+//! authorization HMAC (still computed and checked, ms-tpm-20-ref
+//! `SessionProcess.c`) is keyed with
+//!
+//! * `sessionKey` alone, by default — the authValue is not needed;
+//! * `sessionKey || authValue` after `TPM2_PolicyAuthValue`;
+//! * nothing: after `TPM2_PolicyPassword` the authValue is sent in the
+//!   clear in the HMAC field and the response carries no HMAC.
+//!
+//! A policy session has no bind-entity exception (binding only feeds the
+//! `sessionKey`), and its parameter-encryption key appends the authorized
+//! entity's authValue exactly as for an HMAC session, whatever the policy.
+//! The TPM resets a policy session's policy after each successful
+//! authorization, so the assertions are repeated for every use.
+//! [`SessionType::Trial`] sessions only compute a digest; the host-side
+//! [`crate::policy::PolicyBuilder`] computes the same digest without a TPM.
+//!
+//! # Commands that change the authorizing entity's auth value
+//!
+//! The TPM reads the authorized entity's authValue again when it builds the
+//! response HMAC. For `TPM2_HierarchyChangeAuth` and `TPM2_NV_ChangeAuth`
+//! that is the *new* value; for `TPM2_NV_UndefineSpaceSpecial` (the index is
+//! gone) it is empty. [`Tpm`](crate::Tpm) handles both by command code.
+//! `TPM2_ObjectChangeAuth` leaves the loaded object unchanged, so the old
+//! value is right there.
+//!
+//! # Status
+//!
+//! Implemented and tested against a simulator: password authorization; HMAC
+//! sessions (unbound, bound, salted with RSA or ECC keys); policy and trial
+//! sessions (unbound, bound, salted) with PolicyPCR, PolicySecret,
+//! PolicySigned, PolicyAuthValue, PolicyPassword, PolicyCommandCode,
+//! PolicyOR, PolicyNV, PolicyLocality, PolicyCpHash, PolicyNameHash,
+//! PolicyNvWritten, PolicyDuplicationSelect, PolicyAuthorize (trial only:
+//! no `TPM2_VerifySignature` ticket here yet), PolicyGetDigest and
+//! PolicyRestart; up to three sessions per command, including
+//! encryption/audit-only sessions; AES-CFB and XOR parameter encryption in
+//! both directions through HMAC or policy sessions; the new-auth response
+//! HMAC of the auth-changing commands. Session nonces come from the OS
+//! CSPRNG under `std`, or from an RNG set with
+//! [`Tpm::set_rng`](crate::Tpm::set_rng) (required without `std`).
+//!
+//! Not yet: audit sessions' audit digests (`TPM2_GetSessionAuditDigest`),
+//! PolicyTicket, PolicyCounterTimer, PolicyPhysicalPresence on the TPM,
+//! PolicyTemplate and PolicyAuthorizeNV, and `cpHash`-limited policies
+//! beyond passing `cpHashA` through.
 
 #[cfg(any(test, feature = "std"))]
 use alloc::vec;
@@ -67,9 +120,10 @@ use purecrypto::zeroize::{Zeroize, Zeroizing};
 use crate::crypto;
 use crate::error::{Error, Result};
 use crate::marshal::{Marshal, marshal_tpm2b};
-use crate::types::attributes::SessionAttributes;
+use crate::types::attributes::{ObjectAttributes, SessionAttributes};
 use crate::types::constants::Alg;
 use crate::types::handles::Handle;
+use crate::types::structures::Public;
 
 /// The Name of a permanent/PCR handle (one with no public area) is just the
 /// 4-byte handle value. Object handles use the Name returned at load time.
@@ -122,6 +176,56 @@ impl Marshal for SessionCipher {
     }
 }
 
+/// The kind of session `TPM2_StartAuthSession` creates (`TPM_SE`, Part 2,
+/// §6.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SessionType {
+    /// `TPM_SE_HMAC`: authorizes by an HMAC keyed with the entity's auth
+    /// value (Part 1, §19.6).
+    Hmac,
+    /// `TPM_SE_POLICY`: authorizes when the session's `policyDigest`, built
+    /// by policy commands, matches the entity's `authPolicy` (Part 1,
+    /// §19.7).
+    Policy,
+    /// `TPM_SE_TRIAL`: a policy session that only computes a `policyDigest`
+    /// (the policy assertions are not checked) and cannot authorize
+    /// anything. Read the result with
+    /// [`Tpm::policy_get_digest`](crate::Tpm::policy_get_digest).
+    Trial,
+}
+
+impl SessionType {
+    /// The `TPM_SE` value sent in `TPM2_StartAuthSession`.
+    pub const fn raw(self) -> u8 {
+        match self {
+            SessionType::Hmac => 0x00,
+            SessionType::Policy => 0x01,
+            SessionType::Trial => 0x03,
+        }
+    }
+
+    /// Whether this is a policy (or trial policy) session.
+    pub const fn is_policy(self) -> bool {
+        matches!(self, SessionType::Policy | SessionType::Trial)
+    }
+}
+
+/// Which auth-value proof a policy session's policy has asked for, mirroring
+/// the TPM's `isAuthValueNeeded` / `isPasswordNeeded` session flags (Part 1,
+/// §19.7.11–12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PolicyAuth {
+    /// Neither `TPM2_PolicyAuthValue` nor `TPM2_PolicyPassword` has run: the
+    /// authorization HMAC is keyed with the `sessionKey` alone.
+    None,
+    /// After `TPM2_PolicyAuthValue`: the HMAC key includes the authValue.
+    AuthValue,
+    /// After `TPM2_PolicyPassword`: the authValue goes in the clear in the
+    /// HMAC field, and the response carries no HMAC.
+    Password,
+}
+
 /// The public part of a loaded TPM key used to **salt** a session (the
 /// `tpmKey` of `TPM2_StartAuthSession`, Part 1, §19.6.13).
 ///
@@ -154,6 +258,90 @@ pub enum SaltKey {
         /// The key's `nameAlg`.
         name_alg: Alg,
     },
+}
+
+impl TryFrom<&Public> for SaltKey {
+    type Error = Error;
+
+    /// Takes the salt key from a parsed public area, typically
+    /// [`ReadPublicResult::public_area`] or
+    /// [`CreatePrimaryResult::public_area`]:
+    ///
+    /// ```no_run
+    /// # fn f(tpm: &mut purecrypto_tpm::Tpm<purecrypto_tpm::transport::SimulatorTransport>,
+    /// #      srk: purecrypto_tpm::types::handles::Handle) -> purecrypto_tpm::Result<()> {
+    /// use purecrypto_tpm::session::{SaltKey, SessionOptions};
+    /// use purecrypto_tpm::types::constants::Alg;
+    ///
+    /// let rp = tpm.read_public(srk)?;
+    /// let key = SaltKey::try_from(&rp.public_area()?)?;
+    /// let s = tpm.start_session(&SessionOptions::new(Alg::SHA256)
+    ///     .salted(srk, rp.name.as_slice(), &key))?;
+    /// # let _ = s; Ok(()) }
+    /// ```
+    ///
+    /// Fails with [`Error::Usage`] unless the object is an RSA or ECC key
+    /// with the `decrypt` attribute and a populated `unique` field.
+    ///
+    /// This does not prove that the public area belongs to the TPM object
+    /// you will name as `tpmKey`: see [`SaltKey::from_public_checked`].
+    ///
+    /// [`ReadPublicResult::public_area`]: crate::commands::ReadPublicResult::public_area
+    /// [`CreatePrimaryResult::public_area`]: crate::commands::CreatePrimaryResult::public_area
+    fn try_from(public: &Public) -> Result<Self> {
+        if !public.attributes.contains(ObjectAttributes::DECRYPT) {
+            return Err(Error::Usage("a salt key needs the `decrypt` attribute"));
+        }
+        if let Some(k) = public.ecc_public_key() {
+            if k.x.is_empty() || k.y.is_empty() {
+                return Err(Error::Usage("salt key has no public point"));
+            }
+            return Ok(SaltKey::Ecc {
+                curve: k.curve,
+                x: k.x.to_vec(),
+                y: k.y.to_vec(),
+                name_alg: public.name_alg,
+            });
+        }
+        if let Some(k) = public.rsa_public_key() {
+            if k.modulus.is_empty() {
+                return Err(Error::Usage("salt key has no modulus"));
+            }
+            return Ok(SaltKey::Rsa {
+                modulus: k.modulus.to_vec(),
+                exponent: k.exponent,
+                name_alg: public.name_alg,
+            });
+        }
+        Err(Error::Usage("a salt key must be an RSA or ECC key"))
+    }
+}
+
+impl SaltKey {
+    /// Like [`SaltKey::try_from`], but first checks that `public` hashes to
+    /// `name` (Part 1, §16), the Name you will pass as the salt key's Name.
+    ///
+    /// # Why the Name matters
+    ///
+    /// `TPM2_StartAuthSession` itself never checks that the public key used
+    /// to encrypt the salt belongs to `tpmKey`: the Name only enters that
+    /// command's (unauthorized) `cpHash`. If the key does not match, the TPM
+    /// derives a different salt and the session's first HMAC fails, so a
+    /// mismatch fails closed. The danger is an attacker on the bus who
+    /// answers `TPM2_ReadPublic` with *their* key: the salt is then
+    /// encrypted to them. Compare against a Name you already trust (one
+    /// pinned at provisioning, or computed from a certified public key) to
+    /// rule that out; comparing with the Name returned by the same
+    /// unauthenticated `ReadPublic` only checks consistency.
+    pub fn from_public_checked(public: &Public, name: &[u8]) -> Result<Self> {
+        let computed = public.name()?;
+        if computed.as_slice() != name {
+            return Err(Error::Usage(
+                "salt key public area does not match the given Name",
+            ));
+        }
+        SaltKey::try_from(public)
+    }
 }
 
 /// A freshly generated session salt and its encryption to a [`SaltKey`].
@@ -252,8 +440,8 @@ impl core::fmt::Debug for BindParams<'_> {
     }
 }
 
-/// How to start an HMAC session with
-/// [`Tpm::start_session`](crate::Tpm::start_session) (Part 3,
+/// How to start a session with
+/// [`Tpm::start_typed_session`](crate::Tpm::start_typed_session) (Part 3,
 /// `TPM2_StartAuthSession`).
 ///
 /// ```
@@ -358,6 +546,11 @@ pub struct Session {
     /// `false` once the TPM has flushed the session (a successful command
     /// without `continueSession`) or it was flushed explicitly.
     active: bool,
+    /// HMAC, policy or trial.
+    session_type: SessionType,
+    /// For a policy session: whether the policy so far has asked for the
+    /// authValue (HMAC-keyed) or a password (cleartext).
+    policy_auth: PolicyAuth,
 }
 
 impl Drop for Session {
@@ -374,6 +567,7 @@ impl core::fmt::Debug for Session {
             .field("handle", &self.handle)
             .field("hash_alg", &self.hash_alg)
             .field("attributes", &self.attributes)
+            .field("session_type", &self.session_type)
             .field("cipher", &self.cipher)
             .field("bound", &!self.bound_entity.is_empty())
             .field("active", &self.active)
@@ -481,7 +675,86 @@ impl Session {
             nonce_caller,
             bound_entity,
             active: true,
+            session_type: SessionType::Hmac,
+            policy_auth: PolicyAuth::None,
         })
+    }
+
+    /// Records the session type the session was started with (it must match
+    /// the `sessionType` the TPM saw). [`Session::new`] assumes
+    /// [`SessionType::Hmac`].
+    ///
+    /// A policy session started with a bind entity keeps the bind auth in
+    /// its `sessionKey`, but the bind-entity HMAC exception of an HMAC
+    /// session does not apply to it (the TPM clears `isBound` for policy
+    /// sessions; ms-tpm-20-ref `SessionProcess.c`), so the bind fingerprint
+    /// is dropped here.
+    pub fn with_type(mut self, session_type: SessionType) -> Self {
+        self.session_type = session_type;
+        if session_type.is_policy() {
+            self.bound_entity.zeroize();
+            self.bound_entity = Vec::new();
+        }
+        self
+    }
+
+    /// The session type.
+    pub fn session_type(&self) -> SessionType {
+        self.session_type
+    }
+
+    /// Whether this is a policy or trial session.
+    pub fn is_policy(&self) -> bool {
+        self.session_type.is_policy()
+    }
+
+    /// Whether this policy session's policy so far includes
+    /// `TPM2_PolicyAuthValue` (so authorizations are HMACs keyed with the
+    /// authValue).
+    pub fn policy_auth_value_needed(&self) -> bool {
+        self.policy_auth == PolicyAuth::AuthValue
+    }
+
+    /// Whether this policy session's policy so far includes
+    /// `TPM2_PolicyPassword` (so the authValue is sent in the clear).
+    pub fn policy_password_needed(&self) -> bool {
+        self.policy_auth == PolicyAuth::Password
+    }
+
+    /// Records that a `TPM2_PolicyAuthValue` / `TPM2_PolicyPassword` was
+    /// accepted (each clears the other's flag, as the TPM does).
+    pub(crate) fn set_policy_auth(&mut self, auth: PolicyAuth) {
+        self.policy_auth = auth;
+    }
+
+    /// Whether this session, authorizing an entity (`Some((authValue,
+    /// Name))`) or none (`None`), puts the authValue into the HMAC key — the
+    /// TPM's `includeAuth` (ms-tpm-20-ref `SessionProcess.c`): for an HMAC
+    /// session unless the entity is the bind entity (Part 1, §19.6.11); for a
+    /// policy session only after `TPM2_PolicyAuthValue` or
+    /// `TPM2_PolicyPassword` (Part 1, §19.7.11–12).
+    pub(crate) fn include_auth(&self, auth: Option<(&[u8], &[u8])>) -> bool {
+        let Some((auth_value, name)) = auth else {
+            return false;
+        };
+        if self.is_policy() {
+            return self.policy_auth != PolicyAuth::None;
+        }
+        let is_bind_entity = self.is_bound() && {
+            let e = bound_entity(name, auth_value);
+            e.len() == self.bound_entity.len() && bool::from(e.ct_eq(&self.bound_entity))
+        };
+        !is_bind_entity
+    }
+
+    /// `sessionKey`, followed by `auth_value` (trailing zeros stripped) if
+    /// `include` is set.
+    pub(crate) fn hmac_key_with(&self, include: bool, auth_value: &[u8]) -> Zeroizing<Vec<u8>> {
+        let mut k = Zeroizing::new(self.session_key.clone());
+        if include {
+            k.extend_from_slice(strip_trailing_zeros(auth_value));
+        }
+        k
     }
 
     /// Records the parameter-encryption algorithm the session was started
@@ -523,18 +796,13 @@ impl Session {
     /// dropping `authValue` when that entity is the session's bind entity
     /// (Part 1, §19.6.11). `None` means the session authorizes no handle (an
     /// audit/encryption-only session): the key is `sessionKey`.
+    ///
+    /// For a policy session the authValue is appended only after
+    /// `TPM2_PolicyAuthValue` / `TPM2_PolicyPassword`; see
+    /// [`include_auth`](Self::include_auth).
     pub(crate) fn hmac_key(&self, auth: Option<(&[u8], &[u8])>) -> Zeroizing<Vec<u8>> {
-        let mut k = Zeroizing::new(self.session_key.clone());
-        if let Some((auth_value, name)) = auth {
-            let is_bind_entity = self.is_bound() && {
-                let e = bound_entity(name, auth_value);
-                e.len() == self.bound_entity.len() && bool::from(e.ct_eq(&self.bound_entity))
-            };
-            if !is_bind_entity {
-                k.extend_from_slice(strip_trailing_zeros(auth_value));
-            }
-        }
-        k
+        let include = self.include_auth(auth);
+        self.hmac_key_with(include, auth.map_or(&[][..], |(a, _)| a))
     }
 
     /// The parameter-encryption `sessionValue` (Part 1, §21.1) when this
@@ -545,7 +813,8 @@ impl Session {
     /// exception: the reference implementation (`SessionProcess.c`, the
     /// `extraKey` passed to `CryptParameterDecryption` /
     /// `CryptParameterEncryption`) always appends the authorized entity's
-    /// authValue, bound or not.
+    /// authValue, bound or not — and so does a policy session, whether or
+    /// not its policy includes `TPM2_PolicyAuthValue`.
     pub(crate) fn encryption_key(&self, auth_value: Option<&[u8]>) -> Zeroizing<Vec<u8>> {
         let mut k = Zeroizing::new(self.session_key.clone());
         if let Some(a) = auth_value {
@@ -586,6 +855,22 @@ impl Session {
         })
     }
 
+    /// The command authorization entry of a policy session whose policy
+    /// includes `TPM2_PolicyPassword`: the authValue in the clear in the
+    /// HMAC field (Part 1, §19.7.12), with this session's handle and nonce.
+    pub(crate) fn password_entry(
+        &self,
+        auth_value: &[u8],
+        attributes: SessionAttributes,
+    ) -> AuthCommand {
+        AuthCommand {
+            session_handle: self.handle,
+            nonce_caller: self.nonce_caller.clone(),
+            attributes,
+            hmac: auth_value.to_vec(),
+        }
+    }
+
     /// Checks a response HMAC (Part 1, §19.6.5) under `key` in constant time,
     /// without absorbing the new nonce.
     pub(crate) fn check_response(
@@ -594,6 +879,17 @@ impl Session {
         rp_hash: &[u8],
         resp: &AuthResponse,
     ) -> Result<()> {
+        if self.policy_password_needed() {
+            // After TPM2_PolicyPassword the response HMAC is empty (Part 1,
+            // §19.7.12; ms-tpm-20-ref `BuildSingleResponseAuth`): there is
+            // nothing to verify.
+            if !resp.hmac.is_empty() {
+                return Err(Error::Protocol(alloc::string::String::from(
+                    "unexpected response HMAC for a PolicyPassword session",
+                )));
+            }
+            return Ok(());
+        }
         let expected = crypto::hmac_parts(
             self.hash_alg,
             key,
@@ -614,8 +910,16 @@ impl Session {
 
     /// Absorbs a verified response: takes the new `nonceTPM` and notes
     /// whether the TPM kept the session loaded.
+    ///
+    /// A policy session's policy data (`policyDigest` and the
+    /// authValue/password flags) is reset by the TPM after each successful
+    /// authorization it took part in (Part 1, §19.7.1; ms-tpm-20-ref
+    /// `UpdateInternalSession`), so the local flags are cleared too.
     pub(crate) fn absorb_response(&mut self, resp: &AuthResponse) {
         self.nonce_tpm = resp.nonce_tpm.clone();
+        if self.is_policy() {
+            self.policy_auth = PolicyAuth::None;
+        }
         if !resp
             .attributes
             .contains(SessionAttributes::CONTINUE_SESSION)
@@ -627,7 +931,7 @@ impl Session {
     /// Produces the command authorization entry for a command whose `cpHash`
     /// is given, authorizing object `object_name` with `auth_value`.
     ///
-    /// `nonce_caller` must be supplied by the caller (use [`Self::fresh_nonce`]
+    /// `nonce_caller` must be supplied by the caller (use `Session::fresh_nonce`
     /// under `std`); it is recorded for response verification. This is the
     /// single-session building block; [`Tpm`](crate::Tpm) commands use it
     /// internally and also handle multi-session nonce rules and parameter
@@ -640,6 +944,9 @@ impl Session {
         nonce_caller: Vec<u8>,
     ) -> Result<AuthCommand> {
         self.set_nonce_caller(nonce_caller);
+        if self.policy_password_needed() {
+            return Ok(self.password_entry(auth_value, self.attributes));
+        }
         let key = self.hmac_key(Some((auth_value, object_name)));
         self.command_hmac(&key, cp_hash, &[], self.attributes)
     }
@@ -817,6 +1124,73 @@ mod tests {
         assert_eq!(k_other.len(), s.session_key.len() + 3);
         // An encryption-only use appends nothing.
         assert_eq!(&*s.hmac_key(None), &s.session_key[..]);
+    }
+
+    #[test]
+    fn policy_session_key_follows_policy_flags() {
+        let mut s = Session::new(
+            Handle(0x0300_0000),
+            Alg::SHA256,
+            vec![0xAA; 32],
+            vec![0xBB; 32],
+            SessionAttributes::continue_session(),
+            b"bindauth",
+            b"boundname",
+            b"",
+        )
+        .unwrap()
+        .with_type(SessionType::Policy);
+        assert!(s.is_policy());
+        // No bind-entity exception for policy sessions.
+        assert!(!s.is_bound());
+        let auth = Some((&b"objauth"[..], &b"name"[..]));
+        // Default: sessionKey alone.
+        assert_eq!(&*s.hmac_key(auth), &s.session_key[..]);
+        // After PolicyAuthValue: sessionKey || authValue.
+        s.set_policy_auth(PolicyAuth::AuthValue);
+        assert_eq!(s.hmac_key(auth).len(), s.session_key.len() + 7);
+        // Encryption always appends the authValue.
+        assert_eq!(
+            s.encryption_key(Some(b"objauth")).len(),
+            s.session_key.len() + 7
+        );
+        // After PolicyPassword: cleartext entry, empty response HMAC.
+        s.set_policy_auth(PolicyAuth::Password);
+        s.set_nonce_caller(vec![0xCC; 32]);
+        let e = s.password_entry(b"objauth", s.attributes);
+        assert_eq!(e.hmac, b"objauth");
+        let resp = AuthResponse {
+            nonce_tpm: vec![1; 32],
+            attributes: SessionAttributes::continue_session(),
+            hmac: vec![],
+        };
+        s.check_response(&[], &[0; 32], &resp).unwrap();
+        // A successful use resets the policy flags.
+        s.absorb_response(&resp);
+        assert!(!s.policy_password_needed());
+        assert!(s.is_active());
+    }
+
+    #[test]
+    fn salt_key_from_public() {
+        use crate::types::structures::PublicId;
+        let mut p = Public::ecc_storage_parent(Alg::SHA256);
+        // A template has no public point yet.
+        assert!(SaltKey::try_from(&p).is_err());
+        p.unique = PublicId::Ecc {
+            x: vec![1u8; 32].into(),
+            y: vec![2u8; 32].into(),
+        };
+        let k = SaltKey::try_from(&p).unwrap();
+        assert!(matches!(k, SaltKey::Ecc { curve: 0x0003, .. }));
+        let name = p.name().unwrap();
+        assert_eq!(
+            SaltKey::from_public_checked(&p, name.as_slice()).unwrap(),
+            k
+        );
+        assert!(SaltKey::from_public_checked(&p, &name.as_slice()[..10]).is_err());
+        // A signing key cannot salt.
+        assert!(SaltKey::try_from(&Public::ecc_signing(Alg::SHA256)).is_err());
     }
 
     #[test]

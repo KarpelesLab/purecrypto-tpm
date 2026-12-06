@@ -5,8 +5,10 @@
 //! `TPM_PT_NV_BUFFER_MAX`), drive counter / bit-field / extend indices with
 //! [`Tpm::nv_increment`] / [`Tpm::nv_set_bits`] / [`Tpm::nv_extend`], lock
 //! with [`Tpm::nv_write_lock`] / [`Tpm::nv_read_lock`] /
-//! [`Tpm::nv_global_write_lock`], inspect with [`Tpm::nv_read_public`] and
-//! delete with [`Tpm::nv_undefine_space`].
+//! [`Tpm::nv_global_write_lock`], inspect with [`Tpm::nv_read_public`],
+//! change an index's auth value with [`Tpm::nv_change_auth`] and delete with
+//! [`Tpm::nv_undefine_space`] (or, for a `POLICY_DELETE` index,
+//! [`Tpm::nv_undefine_space_special`]).
 //!
 //! # Authorization
 //!
@@ -27,12 +29,17 @@
 //! including between the chunks of one [`Tpm::nv_write`]. Changes the host
 //! cannot see (see [`NvIndex`]) require a refresh via [`Tpm::nv_read_public`].
 //!
+//! # Policy authorization
+//!
+//! `POLICYWRITE` / `POLICYREAD` indices, and the ADMIN-role commands
+//! `TPM2_NV_ChangeAuth` and `TPM2_NV_UndefineSpaceSpecial`, are authorized
+//! with a policy session ([`Tpm::start_policy_session`]) satisfying the
+//! index's `authPolicy`, passed as an [`Auth::Session`] with
+//! [`NvAuthHandle::Index`] (see [`crate::commands::policy`]).
+//!
 //! # Not covered
 //!
-//! `TPM2_NV_UndefineSpaceSpecial` (needs a policy session *and* platform
-//! authorization at once), `TPM2_NV_ChangeAuth` (its ADMIN role requires a
-//! policy session), `TPM2_NV_Certify` and the policy-authorized (`POLICY*`)
-//! paths await multi-session and policy-session support.
+//! `TPM2_NV_Certify` (owned by the attestation commands).
 
 use alloc::vec::Vec;
 
@@ -69,7 +76,7 @@ pub enum NvAuthHandle {
 }
 
 impl NvAuthHandle {
-    fn handle(self, index: &NvIndex) -> Handle {
+    pub(crate) fn handle(self, index: &NvIndex) -> Handle {
         match self {
             NvAuthHandle::Owner => Handle(rh::OWNER),
             NvAuthHandle::Platform => Handle(rh::PLATFORM),
@@ -137,8 +144,8 @@ impl<T: Transport> Tpm<T> {
     /// `TPM2_NV_UndefineSpace` (Part 3, §31.4) — delete `index`, authorized
     /// by the hierarchy that created it (`auth_handle`: [`rh::OWNER`], or
     /// [`rh::PLATFORM`] for a `PLATFORMCREATE` index). Indices with
-    /// [`NvAttributes::POLICY_DELETE`] need `TPM2_NV_UndefineSpaceSpecial`,
-    /// which is not supported yet.
+    /// [`NvAttributes::POLICY_DELETE`] need
+    /// [`nv_undefine_space_special`](Tpm::nv_undefine_space_special).
     pub fn nv_undefine_space(
         &mut self,
         auth_handle: Handle,
@@ -151,6 +158,71 @@ impl<T: Transport> Tpm<T> {
             &[auth_handle, index.handle()],
             &[&name, index.name()],
             &[],
+            auth,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// `TPM2_NV_UndefineSpaceSpecial` (Part 3, §31.5) — delete a
+    /// [`NvAttributes::POLICY_DELETE`] (and `PLATFORMCREATE`) index.
+    ///
+    /// Two authorizations are needed, so `auth` must be an [`Auth::Multi`]:
+    /// first a **policy session** satisfying the index's `authPolicy` (ADMIN
+    /// role; its `authPolicy` usually includes
+    /// `PolicyCommandCode(TPM_CC_NV_UndefineSpaceSpecial)`), with the
+    /// index's auth value; then the platform authorization (`TPM_RH_PLATFORM`,
+    /// password or HMAC session).
+    ///
+    /// The index is gone by the time the TPM computes the response, so the
+    /// policy session's response HMAC uses an empty auth value (handled by
+    /// the session layer).
+    pub fn nv_undefine_space_special(
+        &mut self,
+        index: &NvIndex,
+        auth: &mut Auth<'_>,
+    ) -> Result<()> {
+        let platform = Handle(rh::PLATFORM);
+        let pname = permanent_name(platform);
+        self.run(
+            cc::NV_UNDEFINE_SPACE_SPECIAL,
+            &[index.handle(), platform],
+            &[index.name(), &pname],
+            &[],
+            auth,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// `TPM2_NV_ChangeAuth` (Part 3, §31.15) — set the auth value of `index`
+    /// to `new_auth` (at most the index `nameAlg` digest size).
+    ///
+    /// The command needs the ADMIN role, which for an NV index is **always**
+    /// a policy session (Part 3, §31.15): `auth` must be an
+    /// [`Auth::Session`] with a policy session satisfying the index's
+    /// `authPolicy` (usually including
+    /// `PolicyCommandCode(TPM_CC_NV_ChangeAuth)`) and the index's *current*
+    /// auth value. The TPM computes the response HMAC with the new auth value
+    /// (it updates the index first); the session layer accounts for that.
+    ///
+    /// Use a session with [`SessionAttributes::DECRYPT`] to keep `new_auth`
+    /// off the bus.
+    ///
+    /// [`SessionAttributes::DECRYPT`]: crate::types::attributes::SessionAttributes::DECRYPT
+    pub fn nv_change_auth(
+        &mut self,
+        index: &NvIndex,
+        new_auth: &[u8],
+        auth: &mut Auth<'_>,
+    ) -> Result<()> {
+        let mut p = Vec::new();
+        marshal_tpm2b(new_auth, &mut p).map_err(|_| Error::Usage("new auth value too long"))?;
+        self.run(
+            cc::NV_CHANGE_AUTH,
+            &[index.handle()],
+            &[index.name()],
+            &p,
             auth,
             0,
         )?;

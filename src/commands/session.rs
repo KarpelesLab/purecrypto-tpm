@@ -1,4 +1,5 @@
-//! Session lifecycle: start an authorization session, flush a handle.
+//! Session lifecycle: start an HMAC, policy or trial session
+//! (`TPM2_StartAuthSession`, Part 3, §11.1), flush a handle.
 
 use alloc::vec::Vec;
 
@@ -6,10 +7,10 @@ use purecrypto::rng::{CryptoRng, RngCore};
 
 use crate::error::Result;
 use crate::marshal::{Marshal, Reader, marshal_tpm2b};
-use crate::session::{Session, SessionOptions, permanent_name};
+use crate::session::{Session, SessionOptions, SessionType, permanent_name};
 use crate::tpm::{Auth, Tpm};
 use crate::transport::Transport;
-use crate::types::constants::{Alg, cc, rh, se};
+use crate::types::constants::{Alg, cc, rh};
 use crate::types::handles::Handle;
 
 impl<T: Transport> Tpm<T> {
@@ -17,14 +18,19 @@ impl<T: Transport> Tpm<T> {
     /// over `hash_alg`, with no parameter-encryption cipher.
     ///
     /// `nonce_caller` seeds the rolling-nonce chain and must be at least 16
-    /// bytes; under `std` use [`Tpm::start_hmac_session`] to have one generated
+    /// bytes; under `std` use `Tpm::start_hmac_session` to have one generated
     /// for you. The returned [`Session`] carries
     /// [`CONTINUE_SESSION`](crate::types::attributes::SessionAttributes::CONTINUE_SESSION)
     /// so it survives across commands until you
     /// [`flush`](Tpm::flush_session) it. For salted, bound or encrypting
     /// sessions see [`Tpm::start_session_with_rng`].
     pub fn start_auth_session(&mut self, hash_alg: Alg, nonce_caller: Vec<u8>) -> Result<Session> {
-        self.start_session_raw(&SessionOptions::new(hash_alg), nonce_caller, None)
+        self.start_session_raw(
+            SessionType::Hmac,
+            &SessionOptions::new(hash_alg),
+            nonce_caller,
+            None,
+        )
     }
 
     /// Like [`start_auth_session`](Tpm::start_auth_session) but draws the
@@ -52,6 +58,27 @@ impl<T: Transport> Tpm<T> {
         opts: &SessionOptions<'_>,
         rng: &mut R,
     ) -> Result<Session> {
+        self.start_typed_session_with_rng(SessionType::Hmac, opts, rng)
+    }
+
+    /// `TPM2_StartAuthSession` of the given [`SessionType`] — an HMAC,
+    /// **policy** or **trial** session — as described by `opts` (salt, bind
+    /// entity, cipher, attributes; see
+    /// [`start_session_with_rng`](Tpm::start_session_with_rng)).
+    ///
+    /// A policy session starts with an all-zero `policyDigest`; drive it
+    /// with the policy commands (`Tpm::policy_*`), then pass it in an
+    /// [`Auth::Session`] to authorize an entity whose `authPolicy` matches
+    /// (Part 1, §19.7). Salting or binding a policy session only feeds its
+    /// `sessionKey` (used for the authorization HMAC and parameter
+    /// encryption); unlike an HMAC session, a bound policy session gets no
+    /// bind-entity exception.
+    pub fn start_typed_session_with_rng<R: RngCore + CryptoRng>(
+        &mut self,
+        session_type: SessionType,
+        opts: &SessionOptions<'_>,
+        rng: &mut R,
+    ) -> Result<Session> {
         let n = crate::crypto::digest_size(opts.hash_alg)?;
         let mut nonce = alloc::vec![0u8; n];
         rng.fill_bytes(&mut nonce);
@@ -59,18 +86,74 @@ impl<T: Transport> Tpm<T> {
             Some(s) => Some(s.key.encrypt_salt(rng)?),
             None => None,
         };
-        self.start_session_raw(opts, nonce, salt)
+        self.start_session_raw(session_type, opts, nonce, salt)
     }
 
-    /// [`start_session_with_rng`](Tpm::start_session_with_rng) using the OS
-    /// CSPRNG.
+    /// [`start_typed_session_with_rng`](Tpm::start_typed_session_with_rng)
+    /// using this `Tpm`'s RNG (see [`Tpm::set_rng`]), or the OS CSPRNG under
+    /// `std` if none was set. Without `std` and without an RNG it fails with
+    /// [`Error::Usage`](crate::Error::Usage).
+    pub fn start_typed_session(
+        &mut self,
+        session_type: SessionType,
+        opts: &SessionOptions<'_>,
+    ) -> Result<Session> {
+        match self.take_rng() {
+            Some(mut rng) => {
+                let mut r: &mut (dyn purecrypto::rng::CryptoRngCore + Send + Sync) = &mut *rng;
+                let r = self.start_typed_session_with_rng(session_type, opts, &mut r);
+                self.put_rng(Some(rng));
+                r
+            }
+            None => self.start_typed_session_os(session_type, opts),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn start_typed_session_os(
+        &mut self,
+        session_type: SessionType,
+        opts: &SessionOptions<'_>,
+    ) -> Result<Session> {
+        self.start_typed_session_with_rng(session_type, opts, &mut purecrypto::rng::OsRng)
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn start_typed_session_os(
+        &mut self,
+        _session_type: SessionType,
+        _opts: &SessionOptions<'_>,
+    ) -> Result<Session> {
+        Err(crate::Error::Usage(
+            "no random source: call `Tpm::set_rng` or use `start_typed_session_with_rng`",
+        ))
+    }
+
+    /// Starts a **policy session** ([`SessionType::Policy`]) as described by
+    /// `opts`, drawing randomness as
+    /// [`start_typed_session`](Tpm::start_typed_session) does.
+    pub fn start_policy_session(&mut self, opts: &SessionOptions<'_>) -> Result<Session> {
+        self.start_typed_session(SessionType::Policy, opts)
+    }
+
+    /// Starts a **trial policy session** ([`SessionType::Trial`]): policy
+    /// commands only accumulate the `policyDigest`, which
+    /// [`policy_get_digest`](Tpm::policy_get_digest) returns. Useful to
+    /// compute an `authPolicy` on the TPM.
+    pub fn start_trial_session(&mut self, opts: &SessionOptions<'_>) -> Result<Session> {
+        self.start_typed_session(SessionType::Trial, opts)
+    }
+
+    /// [`start_session_with_rng`](Tpm::start_session_with_rng) using this
+    /// `Tpm`'s RNG if one was set ([`Tpm::set_rng`]), else the OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn start_session(&mut self, opts: &SessionOptions<'_>) -> Result<Session> {
-        self.start_session_with_rng(opts, &mut purecrypto::rng::OsRng)
+        self.start_typed_session(SessionType::Hmac, opts)
     }
 
     fn start_session_raw(
         &mut self,
+        session_type: SessionType,
         opts: &SessionOptions<'_>,
         nonce_caller: Vec<u8>,
         salt: Option<crate::session::EncryptedSalt>,
@@ -91,7 +174,7 @@ impl<T: Transport> Tpm<T> {
         marshal_tpm2b(&nonce_caller, &mut p)?; // nonceCaller
         let encrypted: &[u8] = salt.as_ref().map_or(&[], |s| &s.encrypted);
         marshal_tpm2b(encrypted, &mut p)?; // encryptedSalt
-        p.push(se::HMAC); // sessionType
+        p.push(session_type.raw()); // sessionType
         opts.cipher.marshal(&mut p); // symmetric
         opts.hash_alg.marshal(&mut p); // authHash
 
@@ -122,7 +205,8 @@ impl<T: Transport> Tpm<T> {
             bind_name,
             salt_bytes,
         )?
-        .with_cipher(opts.cipher))
+        .with_cipher(opts.cipher)
+        .with_type(session_type))
     }
 
     /// `TPM2_FlushContext` — evict a transient object or session handle from

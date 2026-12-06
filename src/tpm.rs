@@ -8,10 +8,12 @@
 //! the parameter area, then unframes the response — verifying every session
 //! HMAC and applying session parameter encryption in both directions.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use purecrypto::rng::{CryptoRng, CryptoRngCore, RngCore};
 use purecrypto::zeroize::Zeroizing;
 
 use crate::error::{Error, Result, TpmRc};
@@ -19,7 +21,7 @@ use crate::marshal::{Marshal, Reader, Unmarshal};
 use crate::session::{AuthCommand, AuthResponse, Session};
 use crate::transport::Transport;
 use crate::types::attributes::SessionAttributes;
-use crate::types::constants::{rh, st};
+use crate::types::constants::{cc, rh, st};
 use crate::types::handles::Handle;
 use crate::{crypto, types::constants::Alg};
 
@@ -167,8 +169,12 @@ impl Slot<'_> {
 /// Per-command session bookkeeping shared by request building and response
 /// checking.
 struct SessionPlan {
-    /// HMAC key per slot; `None` for passwords.
+    /// Command HMAC key per slot; `None` for passwords.
     hmac_keys: Vec<Option<Zeroizing<Vec<u8>>>>,
+    /// Response HMAC key per slot; `None` for passwords. It differs from the
+    /// command key when the command changes the authorized entity's auth
+    /// value (see [`response_auth_override`]).
+    resp_hmac_keys: Vec<Option<Zeroizing<Vec<u8>>>>,
     /// Parameter-encryption `sessionValue` per slot; `None` for passwords.
     enc_keys: Vec<Option<Zeroizing<Vec<u8>>>>,
     /// The attributes each slot sends with this command.
@@ -187,15 +193,56 @@ pub(crate) struct RawResponse {
     pub params: Vec<u8>,
 }
 
+/// The random source a [`Tpm`] draws session nonces from, if one was set.
+pub(crate) type BoxedRng = Box<dyn CryptoRngCore + Send + Sync>;
+
 /// A TPM, reached through some [`Transport`].
 pub struct Tpm<T: Transport> {
     transport: T,
+    /// Caller-supplied CSPRNG for `nonceCaller`s (and the session-start
+    /// helpers that take no RNG); `None` means the OS CSPRNG under `std`.
+    rng: Option<BoxedRng>,
 }
 
 impl<T: Transport> Tpm<T> {
     /// Wraps a transport.
     pub fn new(transport: T) -> Self {
-        Tpm { transport }
+        Tpm {
+            transport,
+            rng: None,
+        }
+    }
+
+    /// Sets the CSPRNG this `Tpm` draws session randomness from: the fresh
+    /// `nonceCaller` of every session in each command's authorization area,
+    /// and the nonce and salt of sessions started without an explicit RNG
+    /// ([`Tpm::start_policy_session`], [`Tpm::start_typed_session`], and
+    /// `Tpm::start_session` / `Tpm::start_hmac_session` under `std`).
+    ///
+    /// Without `std` there is no OS CSPRNG, so HMAC and policy sessions need
+    /// this (or the commands fail with [`Error::Usage`]). With `std` the OS
+    /// CSPRNG is the default.
+    pub fn set_rng<R: RngCore + CryptoRng + Send + Sync + 'static>(&mut self, rng: R) {
+        self.rng = Some(Box::new(rng));
+    }
+
+    /// [`set_rng`](Self::set_rng) in builder form.
+    pub fn with_rng<R: RngCore + CryptoRng + Send + Sync + 'static>(mut self, rng: R) -> Self {
+        self.set_rng(rng);
+        self
+    }
+
+    /// Temporarily takes the configured RNG out (to pass it by `&mut` while
+    /// `self` is borrowed), for use with [`Self::put_rng`].
+    pub(crate) fn take_rng(&mut self) -> Option<BoxedRng> {
+        self.rng.take()
+    }
+
+    /// Puts back an RNG taken with [`Self::take_rng`].
+    pub(crate) fn put_rng(&mut self, rng: Option<BoxedRng>) {
+        if self.rng.is_none() {
+            self.rng = rng;
+        }
     }
 
     /// Borrows the underlying transport (e.g. to power on a simulator).
@@ -235,7 +282,7 @@ impl<T: Transport> Tpm<T> {
         resp_handles: usize,
     ) -> Result<RawResponse> {
         let mut slots = auth.slots();
-        let plan = plan_sessions(&mut slots, handles, names, params)?;
+        let plan = plan_sessions(&mut slots, code, handles, names, params, &mut self.rng)?;
 
         let mut body = Vec::new();
         for h in handles {
@@ -261,12 +308,16 @@ impl<T: Transport> Tpm<T> {
                 Slot::Hmac { session, .. } => session.nonce_tpm().to_vec(),
                 Slot::Password(_) => Vec::new(),
             };
+            // Only when that first session authorizes a handle
+            // (ms-tpm-20-ref `ComputeCommandHMAC`).
             let mut extra: Vec<Vec<u8>> = Vec::new();
-            if let Some(d) = plan.decrypt.filter(|&d| d != 0) {
-                extra.push(nonce_of(d));
-            }
-            if let Some(e) = plan.encrypt.filter(|&e| e != 0 && Some(e) != plan.decrypt) {
-                extra.push(nonce_of(e));
+            if slots[0].authorizes_handle() {
+                if let Some(d) = plan.decrypt.filter(|&d| d != 0) {
+                    extra.push(nonce_of(d));
+                }
+                if let Some(e) = plan.encrypt.filter(|&e| e != 0 && Some(e) != plan.decrypt) {
+                    extra.push(nonce_of(e));
+                }
             }
 
             let mut area = Vec::new();
@@ -278,6 +329,14 @@ impl<T: Transport> Tpm<T> {
                         attributes: SessionAttributes::continue_session(),
                         hmac: pw.to_vec(),
                     },
+                    Slot::Hmac {
+                        session,
+                        auth_value: Some(auth_value),
+                    } if session.policy_password_needed() => {
+                        // After TPM2_PolicyPassword the authValue goes in the
+                        // clear (Part 1, §19.7.12).
+                        session.password_entry(auth_value, plan.attrs[i])
+                    }
                     Slot::Hmac { session, .. } => {
                         let cp = cp_hash(session.hash_alg, code, names, &params)?;
                         let key = plan.hmac_keys[i].as_ref().expect("HMAC slot has a value");
@@ -337,9 +396,11 @@ impl<T: Transport> Tpm<T> {
 /// `decrypt | encrypt` drive e.g. both `TPM2_Create` and `TPM2_Unseal`.
 fn plan_sessions(
     slots: &mut [Slot<'_>],
+    code: u32,
     handles: &[Handle],
     names: &[&[u8]],
     params: &[u8],
+    rng: &mut Option<BoxedRng>,
 ) -> Result<SessionPlan> {
     if slots.len() > MAX_SESSIONS {
         return Err(Error::Usage(
@@ -384,32 +445,74 @@ fn plan_sessions(
         }
     }
 
+    let override_auth = response_auth_override(code, params);
     let mut hmac_keys = Vec::with_capacity(slots.len());
+    let mut resp_hmac_keys = Vec::with_capacity(slots.len());
     let mut enc_keys = Vec::with_capacity(slots.len());
     for (i, slot) in slots.iter_mut().enumerate() {
         match slot {
             Slot::Password(_) => {
                 hmac_keys.push(None);
+                resp_hmac_keys.push(None);
                 enc_keys.push(None);
             }
             Slot::Hmac {
                 session,
                 auth_value,
             } => {
-                session.set_nonce_caller(session_nonce(session)?);
+                let n = crypto::digest_size(session.hash_alg)?;
+                let mut nonce = vec![0u8; n];
+                fill_random(rng, &mut nonce)?;
+                session.set_nonce_caller(nonce);
                 let auth = auth_value.map(|a| (a, names[i]));
-                hmac_keys.push(Some(session.hmac_key(auth)));
+                // `includeAuth` is decided when the command is checked; the
+                // value it pulls in for the response is the entity's auth
+                // *after* the command ran.
+                let include = session.include_auth(auth);
+                let cmd_auth = auth_value.unwrap_or(&[]);
+                let resp_auth = match &override_auth {
+                    Some(new) if i == 0 && auth_value.is_some() => new.as_slice(),
+                    _ => cmd_auth,
+                };
+                hmac_keys.push(Some(session.hmac_key_with(include, cmd_auth)));
+                resp_hmac_keys.push(Some(session.hmac_key_with(include, resp_auth)));
                 enc_keys.push(Some(session.encryption_key(*auth_value)));
             }
         }
     }
     Ok(SessionPlan {
         hmac_keys,
+        resp_hmac_keys,
         enc_keys,
         attrs,
         decrypt,
         encrypt,
     })
+}
+
+/// For commands that replace the auth value of the entity their first
+/// handle authorizes, the auth value the TPM uses for that session's
+/// *response* HMAC. The TPM re-reads the entity's authValue when it builds
+/// the response (ms-tpm-20-ref `ComputeResponseHMAC` calls
+/// `EntityGetAuthValue` on the associated handle), and by then
+///
+/// * `TPM2_HierarchyChangeAuth` (Part 3, §24.8) and `TPM2_NV_ChangeAuth`
+///   (Part 3, §31.15) have stored `newAuth`, the first (plaintext) parameter;
+/// * `TPM2_NV_UndefineSpaceSpecial` (Part 3, §31.5) has deleted the index
+///   and re-associated the session with `TPM_RH_NULL`, whose auth is empty
+///   (`SessionRemoveAssociationToHandle`).
+///
+/// `TPM2_ObjectChangeAuth` is not listed: it returns a re-wrapped private
+/// area and leaves the loaded object, and so its auth value, unchanged.
+fn response_auth_override(code: u32, params: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    match code {
+        cc::HIERARCHY_CHANGE_AUTH | cc::NV_CHANGE_AUTH => {
+            let (start, end) = first_tpm2b(params)?;
+            Some(Zeroizing::new(params[start..end].to_vec()))
+        }
+        cc::NV_UNDEFINE_SPACE_SPECIAL => Some(Zeroizing::new(Vec::new())),
+        _ => None,
+    }
 }
 
 /// The `[start, end)` byte range of the data of the `TPM2B` at the head of
@@ -476,7 +579,9 @@ fn parse_response(
     for (i, slot) in slots.iter().enumerate() {
         if let Slot::Hmac { session, .. } = slot {
             let rp = rp_hash(session.hash_alg, rc, code, &pbytes)?;
-            let key = plan.hmac_keys[i].as_ref().expect("HMAC slot has a value");
+            let key = plan.resp_hmac_keys[i]
+                .as_ref()
+                .expect("HMAC slot has a value");
             session.check_response(key, &rp, &entries[i])?;
         }
     }
@@ -553,14 +658,24 @@ fn parse_auth_response(r: &mut Reader<'_>) -> Result<AuthResponse> {
     })
 }
 
+/// Fills `buf` from `rng` if set, else from the OS CSPRNG (`std` only).
+fn fill_random(rng: &mut Option<BoxedRng>, buf: &mut [u8]) -> Result<()> {
+    if let Some(r) = rng {
+        r.fill_bytes(buf);
+        return Ok(());
+    }
+    os_random(buf)
+}
+
 #[cfg(feature = "std")]
-fn session_nonce(session: &Session) -> Result<Vec<u8>> {
-    session.fresh_nonce()
+fn os_random(buf: &mut [u8]) -> Result<()> {
+    purecrypto::rng::OsRng.fill_bytes(buf);
+    Ok(())
 }
 
 #[cfg(not(feature = "std"))]
-fn session_nonce(_session: &Session) -> Result<Vec<u8>> {
+fn os_random(_buf: &mut [u8]) -> Result<()> {
     Err(Error::Usage(
-        "HMAC sessions need a nonceCaller source; enable `std` or supply nonces manually",
+        "sessions need a random source without `std`: call `Tpm::set_rng`",
     ))
 }
