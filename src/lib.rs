@@ -55,6 +55,7 @@ pub mod marshal;
 pub mod session;
 pub mod transport;
 pub mod types;
+pub mod verify;
 
 pub mod commands;
 
